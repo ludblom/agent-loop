@@ -13,6 +13,7 @@ use crate::settings::{self, RepoConfig, Settings, REPO_CONFIG_PATH};
 use crate::worktree::Worktree;
 
 const MIN_BUDGET_USD: f64 = 0.01;
+const MAX_REASON_CHARS: usize = 300;
 
 struct Stop {
     outcome: Outcome,
@@ -136,7 +137,13 @@ fn iterate(
         ));
 
         if verification.diff.is_empty() {
-            return Ok(Stop::new(Outcome::NoProgress, "the agent made no changes"));
+            return Ok(Stop::new(
+                Outcome::NoProgress,
+                format!(
+                    "the agent made no changes. Its reason: {}",
+                    brief(&reply.summary)
+                ),
+            ));
         }
         if verification.accepted() {
             report.commit = Some(worktree.commit(&commit_message(&reply.summary))?);
@@ -217,4 +224,43 @@ fn cost_cap(settings: &Settings) -> Stop {
 fn commit_message(summary: &str) -> String {
     let subject = summary.lines().next().unwrap_or_default();
     format!("agent-loop: {subject}\n\n{summary}")
+}
+
+fn brief(text: &str) -> String {
+    let paragraph = text.trim().split("\n\n").next().unwrap_or_default();
+    let words = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() <= MAX_REASON_CHARS {
+        return words;
+    }
+    let cut: String = words.chars().take(MAX_REASON_CHARS).collect();
+    match cut.rfind(". ") {
+        Some(end) => cut[..=end].to_owned(),
+        None => format!("{}…", cut.trim_end()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brief_keeps_first_paragraph_on_one_line() {
+        assert_eq!(
+            brief("Already trimmed in\nparse().\n\nDetails follow."),
+            "Already trimmed in parse()."
+        );
+    }
+
+    #[test]
+    fn brief_ends_at_last_full_sentence_when_capped() {
+        let reason = brief(&format!("No change needed. {}", "detail ".repeat(60)));
+        assert_eq!(reason, "No change needed.");
+    }
+
+    #[test]
+    fn brief_caps_long_reasons() {
+        let reason = brief(&"word ".repeat(200));
+        assert!(reason.ends_with('…'));
+        assert!(reason.chars().count() <= MAX_REASON_CHARS + 1);
+    }
 }
