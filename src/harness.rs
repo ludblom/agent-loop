@@ -1,0 +1,214 @@
+use std::time::Duration;
+
+use anyhow::Result;
+
+use crate::checks::{self, CheckRun, TestCounts};
+use crate::claude::{AgentReply, AgentStatus, ClaudeCode};
+use crate::cli::Request;
+use crate::guardrails::{guardrail_violations, Evidence, Violation};
+use crate::prompts;
+use crate::report::{IterationRecord, Outcome, Report};
+use crate::settings::{self, RepoConfig, Settings, REPO_CONFIG_PATH};
+use crate::worktree::Worktree;
+
+const MIN_BUDGET_USD: f64 = 0.01;
+
+struct Stop {
+    outcome: Outcome,
+    detail: String,
+}
+
+impl Stop {
+    fn new(outcome: Outcome, detail: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            detail: detail.into(),
+        }
+    }
+}
+
+struct Verification {
+    checks: CheckRun,
+    diff: String,
+    violations: Vec<Violation>,
+}
+
+impl Verification {
+    fn accepted(&self) -> bool {
+        self.checks.passed() && self.violations.is_empty()
+    }
+}
+
+pub fn run(request: &Request) -> Report {
+    let mut report = Report::default();
+    let stop = drive(request, &mut report)
+        .unwrap_or_else(|error| Stop::new(Outcome::Error, format!("{error:#}")));
+    report.outcome = stop.outcome;
+    report.detail = stop.detail;
+    report
+}
+
+fn drive(request: &Request, report: &mut Report) -> Result<Stop> {
+    let worktree = Worktree::create(&request.repo, &request.base)?;
+    report.branch = Some(worktree.branch.clone());
+    report.worktree = Some(worktree.path.clone());
+
+    let settings = load_settings(request, &worktree)?;
+    report.settings = Some(settings.clone());
+
+    let baseline =
+        checks::run_all(&worktree.path, &settings.checks, check_timeout(&settings))?.tests;
+    report.baseline_tests = Some(baseline);
+
+    let stop = iterate(&request.task, &settings, &worktree, baseline, report)?;
+    if stop.outcome == Outcome::Success {
+        worktree.remove()?;
+        report.worktree = None;
+    }
+    Ok(stop)
+}
+
+fn load_settings(request: &Request, worktree: &Worktree) -> Result<Settings> {
+    let repo_config = match worktree.file_at_base(REPO_CONFIG_PATH)? {
+        Some(text) => RepoConfig::parse(&text)?,
+        None => RepoConfig::default(),
+    };
+    settings::resolve(request.overrides.clone(), repo_config)
+}
+
+fn iterate(
+    task: &str,
+    settings: &Settings,
+    worktree: &Worktree,
+    baseline: TestCounts,
+    report: &mut Report,
+) -> Result<Stop> {
+    let claude = ClaudeCode::new(
+        settings.model.clone(),
+        Duration::from_secs(settings.agent_timeout_secs),
+    );
+    let mut session: Option<String> = None;
+    let mut prompt = prompts::initial_prompt(task, &settings.checks, &settings.protected_paths);
+    let mut previous_diff = String::new();
+
+    for number in 1..=settings.max_iterations {
+        let budget = settings.max_cost_usd - report.total_cost_usd;
+        if budget < MIN_BUDGET_USD {
+            return Ok(cost_cap(settings));
+        }
+
+        let invocation = claude.run(&worktree.path, &prompt, session.as_deref(), budget)?;
+        report.total_cost_usd += invocation.cost_usd;
+        session = Some(invocation.session_id);
+
+        let reply = match invocation.reply {
+            Ok(reply) => reply,
+            Err(reason) => {
+                report
+                    .iterations
+                    .push(record(number, invocation.cost_usd, None, None));
+                if report.total_cost_usd + MIN_BUDGET_USD > settings.max_cost_usd {
+                    return Ok(cost_cap(settings));
+                }
+                return Ok(Stop::new(Outcome::Error, reason));
+            }
+        };
+
+        if reply.status == AgentStatus::Blocked {
+            report
+                .iterations
+                .push(record(number, invocation.cost_usd, Some(&reply), None));
+            return Ok(Stop::new(Outcome::Blocked, reply.summary));
+        }
+
+        let verification = verify(settings, worktree, baseline)?;
+        report.iterations.push(record(
+            number,
+            invocation.cost_usd,
+            Some(&reply),
+            Some(&verification),
+        ));
+
+        if verification.diff.is_empty() {
+            return Ok(Stop::new(Outcome::NoProgress, "the agent made no changes"));
+        }
+        if verification.accepted() {
+            report.commit = Some(worktree.commit(&commit_message(&reply.summary))?);
+            return Ok(Stop::new(Outcome::Success, reply.summary));
+        }
+        if verification.diff == previous_diff {
+            return Ok(Stop::new(
+                Outcome::NoProgress,
+                "the diff did not change since the previous iteration",
+            ));
+        }
+
+        prompt = prompts::fix_prompt(&verification.checks, &verification.violations);
+        previous_diff = verification.diff;
+    }
+
+    Ok(Stop::new(
+        Outcome::IterationCap,
+        format!(
+            "checks still failing after {} iterations",
+            settings.max_iterations
+        ),
+    ))
+}
+
+fn verify(settings: &Settings, worktree: &Worktree, baseline: TestCounts) -> Result<Verification> {
+    let checks = checks::run_all(&worktree.path, &settings.checks, check_timeout(settings))?;
+    worktree.stage_all()?;
+    let diff = worktree.staged_diff()?;
+    let changed_files = worktree.changed_files()?;
+
+    let violations = guardrail_violations(&Evidence {
+        baseline_tests: baseline,
+        tests: checks.tests,
+        diff: &diff,
+        changed_files: &changed_files,
+        protected_paths: &settings.protected_paths,
+        head_moved: worktree.head_moved()?,
+    });
+
+    Ok(Verification {
+        checks,
+        diff,
+        violations,
+    })
+}
+
+fn record(
+    number: u32,
+    cost_usd: f64,
+    reply: Option<&AgentReply>,
+    verification: Option<&Verification>,
+) -> IterationRecord {
+    IterationRecord {
+        number,
+        cost_usd,
+        agent_status: reply.map(|reply| reply.status),
+        agent_summary: reply.map(|reply| reply.summary.clone()).unwrap_or_default(),
+        checks_passed: verification.map(|v| v.checks.passed()),
+        tests: verification.map(|v| v.checks.tests),
+        violations: verification
+            .map(|v| v.violations.clone())
+            .unwrap_or_default(),
+    }
+}
+
+fn check_timeout(settings: &Settings) -> Duration {
+    Duration::from_secs(settings.check_timeout_secs)
+}
+
+fn cost_cap(settings: &Settings) -> Stop {
+    Stop::new(
+        Outcome::CostCap,
+        format!("spent the ${:.2} budget", settings.max_cost_usd),
+    )
+}
+
+fn commit_message(summary: &str) -> String {
+    let subject = summary.lines().next().unwrap_or_default();
+    format!("agent-loop: {subject}\n\n{summary}")
+}
