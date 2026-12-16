@@ -15,6 +15,7 @@ pub enum Outcome {
     NoProgress,
     IterationCap,
     CostCap,
+    Cancelled,
     Error,
 }
 
@@ -26,6 +27,7 @@ impl Outcome {
             Self::NoProgress => "no_progress",
             Self::IterationCap => "iteration_cap",
             Self::CostCap => "cost_cap",
+            Self::Cancelled => "cancelled",
             Self::Error => "error",
         }
     }

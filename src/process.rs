@@ -4,7 +4,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+
+use crate::cancel;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -68,6 +70,10 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatu
     loop {
         if let Some(status) = child.try_wait().context("waiting for child process")? {
             return Ok(Some(status));
+        }
+        if cancel::requested() {
+            kill_process_group(child);
+            bail!("cancelled");
         }
         if Instant::now() >= deadline {
             kill_process_group(child);

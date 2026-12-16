@@ -29,14 +29,15 @@ loop.
 
 ## Current state
 
-- Builds and runs end to end. Subcommands: `run` (local repo and task) and
-  `issue` (GitHub issue as the App, draft PR). Modules: `cli` (subcommands),
-  `issue` (the issue flow), `github` (App auth and REST via `ureq`), `git`
-  (commands, authenticated clone and push), `settings` (the
-  `.agent-loop/config.toml` repo config merged with CLI overrides), `harness`
-  (the loop and stop conditions), `claude` (invoking `claude -p`), `checks`
-  (running checks, parsing test counts), `process` (child processes with
-  timeouts that kill the whole process group), `guardrails`, `prompts`,
+- Builds and runs end to end. Subcommands: `run` (local repo and task), `issue`
+  (GitHub issue as the App, draft PR) and `controller` (polls for `agent:ready`,
+  runs `issue` jobs as child processes, SQLite job store in `src/controller/`).
+  Modules: `cli` (subcommands), `issue` (the issue flow), `github` (App auth and
+  REST via `ureq`), `git` (commands, authenticated clone and push), `settings`
+  (the `.agent-loop/config.toml` repo config merged with CLI overrides),
+  `harness` (the loop and stop conditions), `claude` (invoking `claude -p`),
+  `checks` (running checks, parsing test counts), `process` (child processes
+  with timeouts that kill the whole process group), `guardrails`, `prompts`,
   `worktree` (git), `report` (JSON output).
 - The repo config is read from the base commit with `git show`, never from the
   worktree, and `.agent-loop/` is always protected.
@@ -58,8 +59,9 @@ loop.
 
 - Rust 2021, `anyhow` for errors, `clap` derive for the CLI,
   `serde`/`serde_json`.
-- Synchronous `std::process::Command` for now; move to `tokio` only when the
-  orchestrator needs concurrency.
+- Synchronous `std::process::Command`. The controller runs jobs as child
+  processes and polls them, so it needs no async runtime. Revisit `tokio` when
+  `kube-rs` arrives in step 6.
 - Keep `main.rs` small as features grow: split into modules (worktree, claude,
   checks, guardrails, prompts) before adding the next phase.
 - Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
@@ -74,9 +76,9 @@ loop.
 2. (Done) GitHub App and a one-shot command for a single issue: run the
    implement stage, push the branch, open a draft PR; on failure comment on the
    issue and set `agent:needs-human`.
-3. Controller: poll for `agent:ready`, job state machine in SQLite with leases
-   and idempotent steps, labels mirroring the state, and an `Executor` trait
-   with a local process implementation. Move to `tokio` here.
+3. (Done) Controller: poll for `agent:ready`, job state machine in SQLite with
+   leases and idempotent steps, labels mirroring the state, and an `Executor`
+   trait with a local process implementation.
 4. Plan and review stages, with the review/implement loop bounded by round
    count.
 5. CI stage: watch CI on the agent's PR and run ci-fix on failures, bounded by

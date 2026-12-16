@@ -4,17 +4,15 @@ use std::path::PathBuf;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
 
+use crate::cancel;
 use crate::cli::Request;
 use crate::git;
 use crate::github::{AppCredentials, GitHub, Issue, NewPullRequest, PullRequest, RepoName};
 use crate::harness;
+use crate::labels::{DONE, NEEDS_HUMAN, WORKING};
 use crate::report::Report;
 use crate::settings::Overrides;
-use crate::worktree::unique_run_id;
-
-const WORKING: &str = "agent:working";
-const NEEDS_HUMAN: &str = "agent:needs-human";
-const DONE: &str = "agent:done";
+use crate::worktree::{unique_run_id, BRANCH_PREFIX};
 
 pub struct IssueRequest {
     pub repo: RepoName,
@@ -29,6 +27,7 @@ pub struct IssueReport {
     pub repository: String,
     pub issue: u64,
     pub pull_request: Option<String>,
+    pub cancelled: bool,
     pub error: Option<String>,
     pub run: Option<Report>,
 }
@@ -44,6 +43,7 @@ pub fn run(request: IssueRequest) -> IssueReport {
         repository: request.repo.to_string(),
         issue: request.number,
         pull_request: None,
+        cancelled: false,
         error: None,
         run: None,
     };
@@ -69,6 +69,12 @@ fn work(request: IssueRequest, report: &mut IssueReport) -> Result<()> {
         issue.state
     );
 
+    if let Some(pull) = existing_pull_request(&github, issue.number)? {
+        report.pull_request = Some(pull.html_url);
+        github.remove_label(issue.number, NEEDS_HUMAN)?;
+        return github.add_label(issue.number, DONE);
+    }
+
     github.remove_label(issue.number, NEEDS_HUMAN)?;
     github.remove_label(issue.number, DONE)?;
     github.add_label(issue.number, WORKING)?;
@@ -77,6 +83,10 @@ fn work(request: IssueRequest, report: &mut IssueReport) -> Result<()> {
     github.remove_label(issue.number, WORKING)?;
 
     match attempt {
+        Err(error) if cancel::requested() => {
+            report.cancelled = true;
+            Err(error)
+        }
         Ok(pull) => {
             report.pull_request = Some(pull.html_url.clone());
             github.add_label(issue.number, DONE)?;
@@ -88,6 +98,13 @@ fn work(request: IssueRequest, report: &mut IssueReport) -> Result<()> {
             Err(error)
         }
     }
+}
+
+fn existing_pull_request(github: &GitHub, issue: u64) -> Result<Option<PullRequest>> {
+    Ok(github
+        .open_pull_requests()?
+        .into_iter()
+        .find(|pull| pull.closes_issue(issue, BRANCH_PREFIX)))
 }
 
 fn attempt(
@@ -173,7 +190,7 @@ fn success_comment(pull: &PullRequest) -> String {
     )
 }
 
-fn failure_comment(reason: &str) -> String {
+pub fn failure_comment(reason: &str) -> String {
     format!(
         "agent-loop stopped without finishing this issue, so a person needs to take a look.\n\n{}\n",
         quote(reason)

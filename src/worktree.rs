@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 
 use crate::git::run as git;
 
+pub const BRANCH_PREFIX: &str = "agent-loop/";
+
 const COMMITTER: [&str; 4] = [
     "-c",
     "user.name=agent-loop",
@@ -26,7 +28,7 @@ impl Worktree {
             &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
         )?;
         let run_id = unique_run_id();
-        let branch = format!("agent-loop/{run_id}");
+        let branch = format!("{BRANCH_PREFIX}{run_id}");
         let path = std::env::temp_dir().join("agent-loop").join(&run_id);
 
         git(

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 use crate::github::RepoName;
 use crate::issue::IssueRequest;
+use crate::paths;
 use crate::settings::Overrides;
 
 #[derive(Parser, Debug)]
@@ -24,6 +25,21 @@ pub enum Command {
     Run(RunArgs),
     /// Work on a GitHub issue as the GitHub App and open a draft pull request.
     Issue(IssueArgs),
+    /// Watch repositories for issues labelled `agent:ready` and work on them.
+    Controller(ControllerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ControllerArgs {
+    /// Controller configuration [default: ~/.config/agent-loop/config.toml].
+    #[arg(long, env = "AGENT_LOOP_CONFIG")]
+    config: Option<PathBuf>,
+}
+
+impl ControllerArgs {
+    pub fn config_path(self) -> PathBuf {
+        self.config.unwrap_or_else(paths::default_controller_config)
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -130,7 +146,7 @@ impl IssueArgs {
             repo: self.repo,
             number: self.number,
             app_id: self.app_id,
-            private_key: self.private_key.unwrap_or_else(default_private_key),
+            private_key: self.private_key.unwrap_or_else(paths::default_private_key),
             overrides: self.overrides.into(),
         }
     }
@@ -146,9 +162,4 @@ impl From<OverrideArgs> for Overrides {
             max_iterations: args.max_iterations,
         }
     }
-}
-
-fn default_private_key() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".config/agent-loop/app.pem")
 }

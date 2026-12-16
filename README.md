@@ -114,6 +114,58 @@ copy, and `.agent-loop/` is always protected, so an agent cannot weaken its own
 checks. Unknown keys are an error, so a typo such as `protected` does not
 silently drop a guardrail. An empty `checks` list is refused.
 
+## Running the controller
+
+`agent-loop controller` keeps running and works on issues by itself: you add the
+`agent:ready` label, it does the rest.
+
+```sh
+agent-loop controller
+```
+
+It reads `~/.config/agent-loop/config.toml` (or `--config <path>`):
+
+```toml
+poll_interval_secs = 60   # default 60
+max_concurrent_jobs = 2   # default 1
+# database = "~/.local/share/agent-loop/jobs.db"
+
+[github_app]
+app_id = 6250338
+# private_key = "~/.config/agent-loop/app.pem"
+
+[[repo]]
+name = "ludblom/agent-loop-sandbox"
+
+# [[repo]]
+# name = "ludblom/another-repo"
+```
+
+Every poll it lists open issues labelled `agent:ready` in each repo and starts
+an `agent-loop issue` process for each eligible one, up to `max_concurrent_jobs`
+at a time. Each job's JSON report is read from its standard output.
+
+| Situation                                                        | What the controller does                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------------- |
+| `agent:ready` and no other `agent:*` label                       | Queues and starts a job                                       |
+| `agent:working`, `agent:needs-human` or `agent:done` is also set | Leaves the issue alone                                        |
+| `agent:ready` removed while a job is queued or running           | Cancels the job and clears `agent:working`, without a comment |
+| A job crashes without a report, or its lease expires             | Labels the issue `agent:needs-human` and comments             |
+| An open agent pull request already closes the issue              | Labels it `agent:done` without starting a new run             |
+
+To retry an issue that ended in `agent:needs-human`, remove that label; the
+issue is picked up again on the next poll if it still has `agent:ready`. As a
+cost guard, an issue is started at most three times per 24 hours.
+
+Job state lives in SQLite at `~/.local/share/agent-loop/jobs.db`: a `jobs` table
+(queued, working, pr_open, needs_human, cancelled, failed, lost) and an
+append-only `events` table. A partial unique index allows only one active job
+per issue, and leases detect jobs a crashed controller lost track of.
+
+Ctrl-C or SIGTERM stops the controller cleanly: running jobs are cancelled,
+which kills their Claude Code and cargo processes and clears `agent:working`.
+Issues still labelled `agent:ready` are picked up again on the next start.
+
 ## Options
 
 Options for `agent-loop run`. Apart from the first four, `agent-loop issue`
@@ -242,22 +294,26 @@ fi
 
 ## Code layout
 
-| File                | Responsibility                                                    |
-| ------------------- | ----------------------------------------------------------------- |
-| `src/main.rs`       | Entry point: parse args, run, print the report, set the exit code |
-| `src/cli.rs`        | Subcommands and their arguments                                   |
-| `src/settings.rs`   | Repo configuration merged with command-line overrides             |
-| `src/harness.rs`    | The loop and its stop conditions                                  |
-| `src/issue.rs`      | The GitHub issue flow: labels, clone, loop, push, pull request    |
-| `src/github/`       | GitHub App authentication and REST calls                          |
-| `src/claude.rs`     | Invoking `claude -p` and parsing its JSON result                  |
-| `src/checks.rs`     | Running checks and counting tests                                 |
-| `src/guardrails.rs` | Guardrail violations                                              |
-| `src/prompts.rs`    | Prompt builders                                                   |
-| `src/process.rs`    | Child processes with timeouts                                     |
-| `src/git.rs`        | Git commands, including authenticated clone and push              |
-| `src/worktree.rs`   | Git worktree, diff and commit                                     |
-| `src/report.rs`     | The JSON report                                                   |
+| File                | Responsibility                                                         |
+| ------------------- | ---------------------------------------------------------------------- |
+| `src/main.rs`       | Entry point: parse args, run, print the report, set the exit code      |
+| `src/cli.rs`        | Subcommands and their arguments                                        |
+| `src/settings.rs`   | Repo configuration merged with command-line overrides                  |
+| `src/harness.rs`    | The loop and its stop conditions                                       |
+| `src/issue.rs`      | The GitHub issue flow: labels, clone, loop, push, pull request         |
+| `src/controller/`   | The controller loop, its config, the SQLite job store and the executor |
+| `src/cancel.rs`     | Cancellation on SIGINT and SIGTERM                                     |
+| `src/labels.rs`     | The `agent:*` label names                                              |
+| `src/paths.rs`      | Default file locations                                                 |
+| `src/github/`       | GitHub App authentication and REST calls                               |
+| `src/claude.rs`     | Invoking `claude -p` and parsing its JSON result                       |
+| `src/checks.rs`     | Running checks and counting tests                                      |
+| `src/guardrails.rs` | Guardrail violations                                                   |
+| `src/prompts.rs`    | Prompt builders                                                        |
+| `src/process.rs`    | Child processes with timeouts                                          |
+| `src/git.rs`        | Git commands, including authenticated clone and push                   |
+| `src/worktree.rs`   | Git worktree, diff and commit                                          |
+| `src/report.rs`     | The JSON report                                                        |
 
 ## Development
 
@@ -276,6 +332,5 @@ inside a container or VM.
 
 ## Roadmap
 
-Next steps are a controller that picks up issues labelled `agent:ready`
-automatically, plan and review stages, and responding to CI failures. See
-`docs/architecture.md` for the design.
+Next steps are plan and review stages, responding to CI failures, and running
+jobs as Kubernetes Jobs. See `docs/architecture.md` for the design.

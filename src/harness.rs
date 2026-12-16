@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
+use crate::cancel;
 use crate::checks::{self, CheckRun, TestCounts};
 use crate::claude::{AgentReply, AgentStatus, ClaudeCode};
 use crate::cli::Request;
@@ -41,8 +42,13 @@ impl Verification {
 
 pub fn run(request: &Request) -> Report {
     let mut report = Report::default();
-    let stop = drive(request, &mut report)
-        .unwrap_or_else(|error| Stop::new(Outcome::Error, format!("{error:#}")));
+    let stop = drive(request, &mut report).unwrap_or_else(|error| {
+        if cancel::requested() {
+            Stop::new(Outcome::Cancelled, "cancelled by a signal")
+        } else {
+            Stop::new(Outcome::Error, format!("{error:#}"))
+        }
+    });
     report.outcome = stop.outcome;
     report.detail = stop.detail;
     report

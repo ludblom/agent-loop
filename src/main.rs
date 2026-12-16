@@ -1,11 +1,15 @@
+mod cancel;
 mod checks;
 mod claude;
 mod cli;
+mod controller;
 mod git;
 mod github;
 mod guardrails;
 mod harness;
 mod issue;
+mod labels;
+mod paths;
 mod process;
 mod prompts;
 mod report;
@@ -21,7 +25,13 @@ use cli::{Cli, Command};
 use report::Report;
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    if let Err(error) = cancel::listen_for_signals() {
+        eprintln!("{error:#}");
+        return ExitCode::FAILURE;
+    }
+
+    match command {
         Command::Run(args) => {
             let report = match args.into_request() {
                 Ok(request) => harness::run(&request),
@@ -33,6 +43,13 @@ fn main() -> ExitCode {
             let report = issue::run(args.into_request());
             emit(&report, report.succeeded())
         }
+        Command::Controller(args) => match controller::run(&args.config_path()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

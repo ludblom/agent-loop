@@ -45,12 +45,23 @@ pub struct Issue {
     pub title: String,
     pub body: Option<String>,
     pub state: String,
+    #[serde(default)]
+    labels: Vec<Label>,
     pull_request: Option<IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Label {
+    name: String,
 }
 
 impl Issue {
     pub fn is_pull_request(&self) -> bool {
         self.pull_request.is_some()
+    }
+
+    pub fn has_label(&self, name: &str) -> bool {
+        self.labels.iter().any(|label| label.name == name)
     }
 }
 
@@ -58,6 +69,26 @@ impl Issue {
 pub struct PullRequest {
     pub number: u64,
     pub html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    head: Option<Head>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Head {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+impl PullRequest {
+    pub fn closes_issue(&self, issue: u64, branch_prefix: &str) -> bool {
+        let from_agent = self
+            .head
+            .as_ref()
+            .is_some_and(|head| head.name.starts_with(branch_prefix));
+        let first_line = self.body.as_deref().and_then(|body| body.lines().next());
+        from_agent && first_line == Some(format!("Closes #{issue}").as_str())
+    }
 }
 
 pub struct NewPullRequest<'a> {
@@ -91,6 +122,27 @@ impl GitHub {
     pub fn issue(&self, number: u64) -> Result<Issue> {
         self.api.get(
             &format!("/repos/{}/issues/{number}", self.repo),
+            self.token.secret(),
+        )
+    }
+
+    pub fn open_issues_labelled(&self, label: &str) -> Result<Vec<Issue>> {
+        let issues: Vec<Issue> = self.api.get(
+            &format!(
+                "/repos/{}/issues?state=open&per_page=100&labels={label}",
+                self.repo
+            ),
+            self.token.secret(),
+        )?;
+        Ok(issues
+            .into_iter()
+            .filter(|issue| !issue.is_pull_request())
+            .collect())
+    }
+
+    pub fn open_pull_requests(&self) -> Result<Vec<PullRequest>> {
+        self.api.get(
+            &format!("/repos/{}/pulls?state=open&per_page=100", self.repo),
             self.token.secret(),
         )
     }
@@ -148,6 +200,18 @@ mod tests {
         assert_eq!(repo.owner, "ludblom");
         assert_eq!(repo.name, "agent-loop-sandbox");
         assert_eq!(repo.to_string(), "ludblom/agent-loop-sandbox");
+    }
+
+    #[test]
+    fn recognises_agent_pull_request_for_issue() {
+        let pull: PullRequest = serde_json::from_str(
+            r#"{"number": 5, "html_url": "u", "body": "Closes #1\n\nSummary",
+                "head": {"ref": "agent-loop/123-4"}}"#,
+        )
+        .unwrap();
+        assert!(pull.closes_issue(1, "agent-loop/"));
+        assert!(!pull.closes_issue(11, "agent-loop/"));
+        assert!(!pull.closes_issue(1, "other/"));
     }
 
     #[test]
