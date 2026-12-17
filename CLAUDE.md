@@ -124,36 +124,23 @@ Known gaps:
   PR conversation comments (not part of a review) are ignored.
 - The shared target directory is never cleaned, and code from one run's build
   scripts can leave artifacts that later runs on the same repo reuse.
-- Verified live on 2026-12-17 (poker_player#2, Claude Code 2.1.351): plan →
-  implement → review → approved → `agent:done` → merged, $0.02 with Haiku.
-  `implement --pr` was verified by hand on poker_player PR #6 with a
-  request-changes review posted as the App. Human review feedback was verified
-  on poker_player#7: a person's "Request changes" on PR #8 plus removing
-  `agent:done` started a job at implement, and the agent reviewer approved the
-  fix with the request in scope. The shared target dir was used. Not yet seen
-  live: the controller routing a change request from the agent reviewer, and
-  the round-limit hand-off. With small, clear issues the Haiku reviewer has so
-  far always approved.
+- Verified live on 2026-12-17 with Claude Code 2.1.351 and Haiku (about $0.02
+  per issue): plan → implement → review → approved → `agent:done` → merged;
+  `implement --pr` from an agent review and from a person's review; the shared
+  target dir. Not yet seen live: the controller routing a change request from
+  the agent reviewer, and the round-limit hand-off. With small, clear issues
+  the Haiku reviewer has so far always approved.
 - The PR body rounds cost to two decimals, so cheap runs show `$0.00`.
 
 ## Test setup
 
-- Test repo: `ludblom/poker_player` (private, default branch `master`, local
-  copy at `~/repo/poker_player`), a Rust 2024 binary crate that is meant to
-  become a poker game: a table of 8, 7 of them bots of varying skill. Onboarded
-  with `scripts/add-repo.sh`. Its `.agent-loop/config.toml` uses Haiku with a
-  $0.50 cap per stage, checks build, test and clippy (`-D warnings`), and
-  protects `.github/`. The old sandbox `ludblom/agent-loop-sandbox` was deleted.
+- Personal test setup (test repository, GitHub App ID, local paths, account
+  limits) is in `CLAUDE.local.md`, which is gitignored. Ask the user if it is
+  missing.
+- Test against a small private Rust repository onboarded with
+  `scripts/add-repo.sh`, with Haiku and a low `max_cost_usd`.
 - Before filing a test issue, check against the code that it really needs a
   change; several suggested issues turned out to be already handled.
-- GitHub App `agent-loop-personal`, App ID 6265318 (created 2026-12-17 to
-  replace the deleted `agent-loop-ludblom`). Key at
-  `~/.config/agent-loop/app.pem`.
-- The controller config at `~/.config/agent-loop/config.toml` watches
-  `poker_player` and polls every 60 s. The user may already have a controller
-  running.
-- GitHub Actions is blocked on the account, so test repos have no CI.
-- The `sqlite3` CLI is not installed; inspect the job database with Python.
 
 ## Conventions
 

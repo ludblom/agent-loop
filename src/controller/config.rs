@@ -98,17 +98,17 @@ mod tests {
         let config = ControllerConfig::parse(
             r#"
             [github_app]
-            app_id = 6250338
+            app_id = 123456
 
             [[repo]]
-            name = "ludblom/agent-loop-sandbox"
+            name = "octo/sandbox"
             "#,
         )
         .unwrap();
-        assert_eq!(config.app_id, 6250338);
+        assert_eq!(config.app_id, 123456);
         assert_eq!(config.poll_interval, Duration::from_secs(60));
         assert_eq!(config.max_concurrent_jobs, 1);
-        assert_eq!(config.repos[0].to_string(), "ludblom/agent-loop-sandbox");
+        assert_eq!(config.repos[0].to_string(), "octo/sandbox");
         assert_eq!(config.private_key, paths::default_private_key());
     }
 

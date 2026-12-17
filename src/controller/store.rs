@@ -326,7 +326,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 mod tests {
     use super::*;
 
-    const REPO: &str = "ludblom/agent-loop-sandbox";
+    const REPO: &str = "octo/sandbox";
 
     fn store() -> Store {
         Store::with_connection(Connection::open_in_memory().unwrap()).unwrap()

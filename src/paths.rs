@@ -41,9 +41,9 @@ mod tests {
 
     #[test]
     fn target_dir_is_per_repository() {
-        let dir = target_dir("ludblom", "poker_player");
-        assert!(dir.ends_with("agent-loop/target/ludblom/poker_player"));
-        assert_ne!(dir, target_dir("ludblom", "other"));
+        let dir = target_dir("octo", "game");
+        assert!(dir.ends_with("agent-loop/target/octo/game"));
+        assert_ne!(dir, target_dir("octo", "other"));
     }
 
     #[test]

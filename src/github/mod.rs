@@ -339,10 +339,10 @@ mod tests {
 
     #[test]
     fn parses_repo_name() {
-        let repo: RepoName = "ludblom/agent-loop-sandbox".parse().unwrap();
-        assert_eq!(repo.owner, "ludblom");
-        assert_eq!(repo.name, "agent-loop-sandbox");
-        assert_eq!(repo.to_string(), "ludblom/agent-loop-sandbox");
+        let repo: RepoName = "octo/sandbox".parse().unwrap();
+        assert_eq!(repo.owner, "octo");
+        assert_eq!(repo.name, "sandbox");
+        assert_eq!(repo.to_string(), "octo/sandbox");
     }
 
     fn pull_request(head_repo: &str) -> PullRequest {
@@ -369,15 +369,12 @@ mod tests {
 
     #[test]
     fn quote_prefixes_lines_and_defuses_mentions() {
-        assert_eq!(
-            quote("ping @ludblom\nbye"),
-            "> ping @\u{200B}ludblom\n> bye"
-        );
+        assert_eq!(quote("ping @octo\nbye"), "> ping @\u{200B}octo\n> bye");
     }
 
     #[test]
     fn rejects_malformed_repo_names() {
-        for text in ["sandbox", "/sandbox", "ludblom/", "a/b/c"] {
+        for text in ["sandbox", "/sandbox", "octo/", "a/b/c"] {
             assert!(text.parse::<RepoName>().is_err(), "{text}");
         }
     }

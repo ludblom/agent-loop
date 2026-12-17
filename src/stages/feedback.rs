@@ -144,23 +144,23 @@ mod tests {
         .unwrap()
     }
 
-    const BOT: &str = "agent-loop-personal[bot]";
+    const BOT: &str = "agent-loop-test[bot]";
 
     #[test]
     fn only_human_feedback_reviews_on_the_commit_are_candidates() {
         let on_head = |login, state| review(1, login, state, "head", "x");
         assert!(is_candidate(
-            &on_head("ludblom", "CHANGES_REQUESTED"),
+            &on_head("octo", "CHANGES_REQUESTED"),
             BOT,
             Some("head")
         ));
         assert!(is_candidate(
-            &on_head("ludblom", "COMMENTED"),
+            &on_head("octo", "COMMENTED"),
             BOT,
             Some("head")
         ));
         assert!(!is_candidate(
-            &on_head("ludblom", "APPROVED"),
+            &on_head("octo", "APPROVED"),
             BOT,
             Some("head")
         ));
@@ -171,7 +171,7 @@ mod tests {
             Some("head")
         ));
 
-        let old = review(2, "ludblom", "CHANGES_REQUESTED", "old", "x");
+        let old = review(2, "octo", "CHANGES_REQUESTED", "old", "x");
         assert!(!is_candidate(&old, BOT, Some("head")));
         assert!(is_candidate(&old, BOT, None));
     }
@@ -184,8 +184,8 @@ mod tests {
             comment(8, "src/other.rs", Some(1), "Not this review"),
         ];
         let human = human_review(
-            &review(7, "ludblom", "CHANGES_REQUESTED", "head", ""),
-            "ludblom".to_owned(),
+            &review(7, "octo", "CHANGES_REQUESTED", "head", ""),
+            "octo".to_owned(),
             &comments,
         )
         .unwrap();
@@ -197,8 +197,8 @@ mod tests {
             ]
         );
         assert!(human_review(
-            &review(9, "ludblom", "COMMENTED", "head", "  "),
-            "ludblom".to_owned(),
+            &review(9, "octo", "COMMENTED", "head", "  "),
+            "octo".to_owned(),
             &comments
         )
         .is_none());
@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn combine_labels_each_source() {
         let human = HumanReview {
-            reviewer: "ludblom".to_owned(),
+            reviewer: "octo".to_owned(),
             changes_requested: true,
             body: "Please use rand.".to_owned(),
             comments: vec!["src/deck.rs line 3: here".to_owned()],
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(
             text,
             "From the agent-loop reviewer:\nAdd a test.\n\n\
-             From ludblom (a person with write access), who requested changes:\n\
+             From octo (a person with write access), who requested changes:\n\
              Please use rand.\nInline comments:\n- src/deck.rs line 3: here"
         );
         assert_eq!(combine(None, &[]), None);

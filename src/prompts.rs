@@ -252,13 +252,13 @@ mod tests {
         let prompt = review_prompt(
             "Add a flag",
             Some("the plan"),
-            Some("From ludblom: use rand"),
+            Some("From octo: use rand"),
             "+fn x() {}",
             &[],
         );
         assert!(prompt.contains("<diff>\n+fn x() {}\n</diff>"));
         assert!(prompt.contains("<plan>\nthe plan\n</plan>"));
-        assert!(prompt.contains("<human_review>\nFrom ludblom: use rand\n</human_review>"));
+        assert!(prompt.contains("<human_review>\nFrom octo: use rand\n</human_review>"));
 
         let long = review_prompt("t", None, None, &"é".repeat(MAX_DIFF_CHARS), &[]);
         assert!(long.contains("[diff truncated"));

@@ -53,11 +53,11 @@ as a GitHub App, clones the repository fresh, posts its result on GitHub and
 prints a JSON report:
 
 ```sh
-export AGENT_LOOP_APP_ID=6265318
-agent-loop plan ludblom/poker_player 1
-agent-loop implement ludblom/poker_player 1
-agent-loop review ludblom/poker_player 1 --pr 2
-agent-loop implement ludblom/poker_player 1 --pr 2
+export AGENT_LOOP_APP_ID=123456
+agent-loop plan you/your-repo 1
+agent-loop implement you/your-repo 1
+agent-loop review you/your-repo 1 --pr 2
+agent-loop implement you/your-repo 1 --pr 2
 ```
 
 | Stage                | Tools                | Reads                                  | Posts                                                      |
@@ -155,7 +155,7 @@ empty `checks` list is refused.
 in with access to the repository, plus `jq`, `curl` and `openssl`:
 
 ```sh
-scripts/add-repo.sh ludblom/another-repo --app-id 6265318 --model sonnet \
+scripts/add-repo.sh you/another-repo --app-id 123456 --model sonnet \
   --protect tests/ --protect .github/ --dry-run
 ```
 
@@ -184,14 +184,14 @@ max_concurrent_jobs = 2   # default 1
 # database = "~/.local/share/agent-loop/jobs.db"
 
 [github_app]
-app_id = 6265318
+app_id = 123456
 # private_key = "~/.config/agent-loop/app.pem"
 
 [[repo]]
-name = "ludblom/poker_player"
+name = "you/your-repo"
 
 # [[repo]]
-# name = "ludblom/another-repo"
+# name = "you/another-repo"
 ```
 
 Every poll it lists open issues labelled `agent:ready` in each repo and queues a
