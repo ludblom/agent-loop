@@ -22,8 +22,13 @@ cargo build --release
 
 ./target/release/agent-loop run \
   --repo ../my-crate \
-  --task "The add function returns wrong results. Fix it."
+  --task "The add function returns wrong results. Fix it." \
+  --allow-failing-baseline
 ```
+
+`--allow-failing-baseline` is there because this task is to fix a failing test.
+Without it, the harness refuses to start when the checks already fail before
+any change, since the cause is then usually the repository or its environment.
 
 The task can also come from a file, for example a ticket body:
 
@@ -60,7 +65,7 @@ agent-loop implement ludblom/poker_player 1 --pr 2
 | `plan`               | read-only            | issue                                  | the plan as an issue comment, or stops with `blocked`      |
 | `implement`          | edit + `cargo`       | issue, latest plan                     | a branch and a draft pull request that starts `Closes #n`  |
 | `review --pr <n>`    | read-only            | issue, latest plan, pull request diff  | a pull request review: approve or request changes          |
-| `implement --pr <n>` | edit + `cargo`       | issue, latest plan, latest review      | a commit on the pull request's branch and a comment on it  |
+| `implement --pr <n>` | edit + `cargo`       | issue, latest plan, review feedback    | a commit on the pull request's branch and a comment on it  |
 
 The implement stage is the harness loop described below; its checks and
 guardrails decide whether the work is accepted. The plan and review stages run
@@ -73,8 +78,20 @@ its own pull request, so its reviews are comments whose marker carries the
 verdict. A review stage only accepts pull requests from an `agent-loop/` branch
 in the same repository.
 
+Review feedback for `implement --pr` is everything on the pull request's latest
+commit: the App's own review if it requested changes, and reviews ("Request
+changes" or "Comment", with their inline comments) from people with write access
+to the repository. Reviews from anyone else are ignored. The review stage also
+reads those people's earlier reviews, so it treats changes they asked for as in
+scope.
+
 The stages do not touch labels; the controller does. On failure an implement
 stage keeps its local clone for inspection and pushes nothing.
+
+The implement stage builds in a cargo target directory shared by all runs on the
+same repository, `~/.cache/agent-loop/target/<owner>/<repo>` (or under
+`$XDG_CACHE_HOME`), so only the first run compiles everything. Its size grows
+over time; delete it to start fresh.
 
 ### GitHub App setup
 
@@ -108,6 +125,7 @@ Every key is optional:
 
 ```toml
 model = "sonnet"
+allow_failing_baseline = false  # true: start even if the checks already fail
 checks = [
   "cargo build --all-targets",
   "cargo test",
@@ -192,6 +210,7 @@ plan ──► implement ──► review ──► approved: agent:done
 | ---------------------------------------------------------------- | -------------------------------------------------------------- |
 | `agent:ready` and no other `agent:*` label                       | Queues a job at `plan` and sets `agent:working`                |
 | An open agent pull request already closes the issue              | Queues the job at `review` of that pull request instead        |
+| ... and a person reviewed its latest commit                      | Queues the job at `implement` on that pull request             |
 | `agent:working`, `agent:needs-human` or `agent:done` is also set | Leaves the issue alone                                         |
 | The reviewer approves                                            | Sets `agent:done` and comments; the pull request stays a draft |
 | A stage stops without success, or the round limit is reached     | Sets `agent:needs-human` and comments with the reason          |
@@ -223,17 +242,18 @@ stages continue where they were.
 Options for `agent-loop run`. Apart from the first four, the stage commands
 accept them too. Command-line options override the repo configuration.
 
-| Option                 | Default                                   | Description                                                             |
-| ---------------------- | ----------------------------------------- | ----------------------------------------------------------------------- |
-| `--repo <path>`        | `.`                                       | Git repository to work on                                               |
-| `--task <text>`        |                                           | Task description (or use `--task-file`)                                 |
-| `--task-file <path>`   |                                           | File containing the task description                                    |
-| `--base <ref>`         | `HEAD`                                    | Commit or branch the worktree starts from; the repo config is read here |
-| `--check <cmd>`        | `cargo build --all-targets`, `cargo test` | Shell command that must succeed; repeat for several                     |
-| `--protect <path>`     | `.agent-loop/`                            | File or directory the agent must not change; repeat for several         |
-| `--max-iterations <n>` | `5`                                       | Agent runs before giving up                                             |
-| `--max-cost-usd <usd>` | `5.0`                                     | Total spend across all runs                                             |
-| `--model <name>`       | Claude Code's default                     | Model, e.g. `sonnet`, `opus`, `haiku`                                   |
+| Option                     | Default                                   | Description                                                             |
+| -------------------------- | ----------------------------------------- | ----------------------------------------------------------------------- |
+| `--repo <path>`            | `.`                                       | Git repository to work on                                               |
+| `--task <text>`            | ----------------------------------------- | Task description (or use `--task-file`)                                 |
+| `--task-file <path>`       | ----------------------------------------- | File containing the task description                                    |
+| `--base <ref>`             | `HEAD`                                    | Commit or branch the worktree starts from; the repo config is read here |
+| `--check <cmd>`            | `cargo build --all-targets`, `cargo test` | Shell command that must succeed; repeat for several                     |
+| `--protect <path>`         | `.agent-loop/`                            | File or directory the agent must not change; repeat for several         |
+| `--max-iterations <n>`     | `5`                                       | Agent runs before giving up                                             |
+| `--max-cost-usd <usd>`     | `5.0`                                     | Total spend across all runs                                             |
+| `--model <name>`           | Claude Code's default                     | Model, e.g. `sonnet`, `opus`, `haiku`                                   |
+| `--allow-failing-baseline` | off                                       | Start even if the checks fail before any change                         |
 
 `--check` replaces the checks from the repo config, so list every check you
 want. `--protect` adds to the protected paths from the repo config:
@@ -255,7 +275,8 @@ agent-loop run --repo ../my-crate --task-file ticket.md \
    commands, always the default branch, even when continuing a pull request)
    and merged with the command-line options.
 3. **Baseline.** The checks run once before any change, to record how many tests
-   ran.
+   ran. If a check already fails, the run stops with `baseline_failed`, unless
+   `allow_failing_baseline` is set because the task is to fix it.
 4. **Agent run.** Claude Code runs in the worktree with a prompt holding the
    task and the list of checks. The task text sits inside `<task>` delimiters
    and is treated as data, not instructions. The agent can only read and edit
@@ -285,14 +306,15 @@ These catch fake fixes:
 
 Every run ends with one of these outcomes:
 
-| Outcome         | Meaning                                                                          |
-| --------------- | -------------------------------------------------------------------------------- |
-| `success`       | Checks pass, no violations, changes committed                                    |
-| `blocked`       | The agent reported that it needs help from a person                              |
-| `no_progress`   | The agent changed nothing, or the diff was the same as in the previous iteration |
-| `iteration_cap` | `--max-iterations` reached                                                       |
-| `cost_cap`      | `--max-cost-usd` spent                                                           |
-| `error`         | Something failed (git, Claude Code, a bad argument)                              |
+| Outcome           | Meaning                                                                          |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `success`         | Checks pass, no violations, changes committed                                    |
+| `baseline_failed` | The checks failed before any change, and failing checks are not allowed          |
+| `blocked`         | The agent reported that it needs help from a person                              |
+| `no_progress`     | The agent changed nothing, or the diff was the same as in the previous iteration |
+| `iteration_cap`   | `--max-iterations` reached                                                       |
+| `cost_cap`        | `--max-cost-usd` spent                                                           |
+| `error`           | Something failed (git, Claude Code, a bad argument)                              |
 
 Anything other than `success` hands the task back to a person. The worktree is
 kept so its state can be looked at; on success it is removed and only the branch

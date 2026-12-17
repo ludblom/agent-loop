@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ use crate::worktree::Worktree;
 
 const MIN_BUDGET_USD: f64 = 0.01;
 const MAX_REASON_CHARS: usize = 300;
+const BASELINE_TAIL_LINES: usize = 15;
 
 struct Stop {
     outcome: Outcome,
@@ -67,16 +69,35 @@ fn drive(request: &Request, report: &mut Report) -> Result<Stop> {
     )?;
     report.settings = Some(settings.clone());
 
-    let baseline =
-        checks::run_all(&worktree.path, &settings.checks, check_timeout(&settings))?.tests;
-    report.baseline_tests = Some(baseline);
+    let target_dir = request.target_dir.as_deref();
+    let baseline = checks::run_all(
+        &worktree.path,
+        &settings.checks,
+        check_timeout(&settings),
+        target_dir,
+    )?;
+    report.baseline_tests = Some(baseline.tests);
+    if !baseline.passed() && !settings.allow_failing_baseline {
+        return Ok(Stop::new(
+            Outcome::BaselineFailed,
+            baseline_failure(&baseline),
+        ));
+    }
+    let baseline = baseline.tests;
 
     let assignment = Assignment {
         task: &request.task,
         plan: request.plan.as_deref(),
         review: request.review.as_deref(),
     };
-    let stop = iterate(&assignment, &settings, &worktree, baseline, report)?;
+    let stop = iterate(
+        &assignment,
+        &settings,
+        &worktree,
+        baseline,
+        target_dir,
+        report,
+    )?;
     if stop.outcome == Outcome::Success {
         worktree.remove()?;
         report.worktree = None;
@@ -89,12 +110,14 @@ fn iterate(
     settings: &Settings,
     worktree: &Worktree,
     baseline: TestCounts,
+    target_dir: Option<&Path>,
     report: &mut Report,
 ) -> Result<Stop> {
     let claude = ClaudeCode::new(
         settings.model.clone(),
         Duration::from_secs(settings.agent_timeout_secs),
-    );
+    )
+    .with_target_dir(target_dir.map(Path::to_path_buf));
     let mut session: Option<String> = None;
     let mut prompt =
         prompts::initial_prompt(assignment, &settings.checks, &settings.protected_paths);
@@ -136,7 +159,7 @@ fn iterate(
             return Ok(Stop::new(Outcome::Blocked, reply.summary));
         }
 
-        let verification = verify(settings, worktree, baseline)?;
+        let verification = verify(settings, worktree, baseline, target_dir)?;
         report.iterations.push(record(
             number,
             invocation.cost_usd,
@@ -177,8 +200,18 @@ fn iterate(
     ))
 }
 
-fn verify(settings: &Settings, worktree: &Worktree, baseline: TestCounts) -> Result<Verification> {
-    let checks = checks::run_all(&worktree.path, &settings.checks, check_timeout(settings))?;
+fn verify(
+    settings: &Settings,
+    worktree: &Worktree,
+    baseline: TestCounts,
+    target_dir: Option<&Path>,
+) -> Result<Verification> {
+    let checks = checks::run_all(
+        &worktree.path,
+        &settings.checks,
+        check_timeout(settings),
+        target_dir,
+    )?;
     worktree.stage_all()?;
     let diff = worktree.staged_diff()?;
     let changed_files = worktree.changed_files()?;
@@ -229,6 +262,23 @@ fn cost_cap(settings: &Settings) -> Stop {
     )
 }
 
+fn baseline_failure(baseline: &CheckRun) -> String {
+    let mut detail = String::from(
+        "the checks already fail before any change, so the cause is in the repository \
+         or its environment, not in the task. Fix them, or set \
+         `allow_failing_baseline = true` in .agent-loop/config.toml if the task is to \
+         fix them.",
+    );
+    for failure in baseline.failures() {
+        detail.push_str(&format!(
+            "\n\n`{}` failed. End of its output:\n\n```text\n{}\n```",
+            failure.command,
+            checks::tail(&failure.output_tail, BASELINE_TAIL_LINES)
+        ));
+    }
+    detail
+}
+
 fn commit_message(summary: &str) -> String {
     let subject = summary.lines().next().unwrap_or_default();
     format!("agent-loop: {subject}\n\n{summary}")
@@ -250,6 +300,30 @@ pub fn brief(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_failure_names_failed_checks_and_the_opt_out() {
+        let baseline = CheckRun {
+            results: vec![
+                checks::CheckResult {
+                    command: "cargo build".to_owned(),
+                    passed: true,
+                    output_tail: String::new(),
+                },
+                checks::CheckResult {
+                    command: "cargo test".to_owned(),
+                    passed: false,
+                    output_tail: "connection refused".to_owned(),
+                },
+            ],
+            tests: TestCounts::default(),
+        };
+        let detail = baseline_failure(&baseline);
+        assert!(detail.contains("allow_failing_baseline = true"));
+        assert!(detail.contains("`cargo test` failed"));
+        assert!(detail.contains("```text\nconnection refused\n```"));
+        assert!(!detail.contains("`cargo build` failed"));
+    }
 
     #[test]
     fn brief_keeps_first_paragraph_on_one_line() {

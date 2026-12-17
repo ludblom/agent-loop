@@ -122,8 +122,40 @@ pub struct Comment {
 
 impl Comment {
     pub fn is_by(&self, login: &str) -> bool {
-        self.user.as_ref().is_some_and(|user| user.login == login)
+        is_by(self.user.as_ref(), login)
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Review {
+    pub id: u64,
+    pub body: Option<String>,
+    pub user: Option<Author>,
+    pub state: String,
+    pub commit_id: Option<String>,
+}
+
+impl Review {
+    pub fn is_by(&self, login: &str) -> bool {
+        is_by(self.user.as_ref(), login)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewComment {
+    pub pull_request_review_id: Option<u64>,
+    pub path: String,
+    pub line: Option<u64>,
+    pub body: String,
+}
+
+#[derive(Deserialize)]
+struct Permission {
+    permission: String,
+}
+
+fn is_by(user: Option<&Author>, login: &str) -> bool {
+    user.is_some_and(|user| user.login == login)
 }
 
 pub fn quote(text: &str) -> String {
@@ -160,6 +192,10 @@ impl GitHub {
 
     pub fn bot_login(&self, credentials: &AppCredentials) -> Result<String> {
         credentials.bot_login(&self.api)
+    }
+
+    pub fn repo(&self) -> &RepoName {
+        &self.repo
     }
 
     pub fn token(&self) -> &InstallationToken {
@@ -209,8 +245,23 @@ impl GitHub {
         self.all_pages(&format!("/repos/{}/issues/{issue}/comments", self.repo))
     }
 
-    pub fn reviews(&self, pull: u64) -> Result<Vec<Comment>> {
+    pub fn reviews(&self, pull: u64) -> Result<Vec<Review>> {
         self.all_pages(&format!("/repos/{}/pulls/{pull}/reviews", self.repo))
+    }
+
+    pub fn review_comments(&self, pull: u64) -> Result<Vec<ReviewComment>> {
+        self.all_pages(&format!("/repos/{}/pulls/{pull}/comments", self.repo))
+    }
+
+    pub fn can_write(&self, login: &str) -> Result<bool> {
+        let permission: Permission = self.api.get(
+            &format!("/repos/{}/collaborators/{login}/permission", self.repo),
+            self.token.secret(),
+        )?;
+        Ok(matches!(
+            permission.permission.as_str(),
+            "admin" | "maintain" | "write"
+        ))
     }
 
     pub fn post_review(&self, pull: u64, commit: &str, body: &str) -> Result<()> {

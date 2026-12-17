@@ -51,17 +51,23 @@ impl CheckRun {
     }
 }
 
-pub fn run_all(dir: &Path, commands: &[String], timeout: Duration) -> Result<CheckRun> {
+pub fn run_all(
+    dir: &Path,
+    commands: &[String],
+    timeout: Duration,
+    target_dir: Option<&Path>,
+) -> Result<CheckRun> {
     let mut results = Vec::with_capacity(commands.len());
     let mut tests = TestCounts::default();
 
     for command in commands {
-        let finished = process::run(
-            Command::new("sh").arg("-c").arg(command).current_dir(dir),
-            None,
-            timeout,
-        )
-        .with_context(|| format!("running check `{command}`"))?;
+        let mut shell = Command::new("sh");
+        shell.arg("-c").arg(command).current_dir(dir);
+        if let Some(target_dir) = target_dir {
+            shell.env("CARGO_TARGET_DIR", target_dir);
+        }
+        let finished = process::run(&mut shell, None, timeout)
+            .with_context(|| format!("running check `{command}`"))?;
 
         let mut combined = format!("{}{}", finished.stdout, finished.stderr);
         if finished.timed_out() {

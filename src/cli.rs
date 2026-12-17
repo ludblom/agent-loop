@@ -138,6 +138,10 @@ struct OverrideArgs {
     /// Model passed to Claude Code, e.g. `sonnet` or `opus`.
     #[arg(long)]
     model: Option<String>,
+
+    /// Start even if the checks already fail before any change, e.g. to fix a failing test.
+    #[arg(long)]
+    allow_failing_baseline: bool,
 }
 
 #[derive(Debug)]
@@ -148,6 +152,7 @@ pub struct Request {
     pub review: Option<String>,
     pub base: String,
     pub config_rev: String,
+    pub target_dir: Option<PathBuf>,
     pub overrides: Overrides,
 }
 
@@ -171,6 +176,7 @@ impl RunArgs {
             review: None,
             config_rev: self.base.clone(),
             base: self.base,
+            target_dir: None,
             overrides: self.overrides.into(),
         })
     }
@@ -212,6 +218,7 @@ impl From<OverrideArgs> for Overrides {
     fn from(args: OverrideArgs) -> Self {
         Self {
             model: args.model,
+            allow_failing_baseline: args.allow_failing_baseline,
             checks: args.checks,
             protect: args.protect,
             max_cost_usd: args.max_cost_usd,

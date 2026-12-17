@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use crate::cancel;
 use crate::github::{quote, AppCredentials, GitHub, Issue, PullRequest, RepoName};
 use crate::labels::{DONE, NEEDS_HUMAN, READY, WORKING};
-use crate::stages::{PullRequestRef, Stage, StageReport};
+use crate::stages::{feedback, PullRequestRef, Stage, StageReport};
 use crate::worktree::BRANCH_PREFIX;
 use config::ControllerConfig;
 use executor::{Executor, JobSpec, LocalProcess};
@@ -36,6 +36,7 @@ pub fn run(config_path: &Path) -> Result<()> {
     );
     let mut controller = Controller {
         owner: format!("controller-{}", std::process::id()),
+        bot: None,
         config,
         credentials,
         store,
@@ -66,6 +67,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 
 struct Controller {
     owner: String,
+    bot: Option<String>,
     config: ControllerConfig,
     credentials: AppCredentials,
     store: Store,
@@ -109,9 +111,16 @@ impl Controller {
             };
             let existing = pulls
                 .iter()
-                .find(|pull| pull.closes_issue(issue.number, BRANCH_PREFIX))
-                .map(PullRequestRef::from);
-            let stage = first_stage(existing.as_ref());
+                .find(|pull| pull.closes_issue(issue.number, BRANCH_PREFIX));
+            let has_feedback = match existing {
+                Some(pull) => {
+                    let bot = self.bot_login(&github)?;
+                    !feedback::human_reviews(&github, pull, &bot, true)?.is_empty()
+                }
+                None => false,
+            };
+            let existing = existing.map(PullRequestRef::from);
+            let stage = first_stage(existing.as_ref(), has_feedback);
             if let Some(id) =
                 self.store
                     .enqueue(&repo_name, issue.number, stage, existing.as_ref(), now())?
@@ -357,6 +366,15 @@ impl Controller {
         github.comment(job.issue, &failure_comment(reason, job.pr_number))
     }
 
+    fn bot_login(&mut self, github: &GitHub) -> Result<String> {
+        if let Some(bot) = &self.bot {
+            return Ok(bot.clone());
+        }
+        let bot = github.bot_login(&self.credentials)?;
+        self.bot = Some(bot.clone());
+        Ok(bot)
+    }
+
     fn github(&self, repo: &RepoName) -> Result<GitHub> {
         GitHub::connect(&self.credentials, repo.clone())
     }
@@ -389,10 +407,11 @@ fn is_eligible(issue: &Issue) -> bool {
         .any(|label| issue.has_label(label))
 }
 
-fn first_stage(existing_pull: Option<&PullRequestRef>) -> Stage {
-    match existing_pull {
-        Some(_) => Stage::Review,
-        None => Stage::Plan,
+fn first_stage(existing_pull: Option<&PullRequestRef>, has_human_feedback: bool) -> Stage {
+    match (existing_pull, has_human_feedback) {
+        (Some(_), true) => Stage::Implement,
+        (Some(_), false) => Stage::Review,
+        (None, _) => Stage::Plan,
     }
 }
 
@@ -476,13 +495,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_agent_pull_request_starts_at_review() {
+    fn existing_agent_pull_request_starts_at_review_or_at_a_fix() {
         let pull = PullRequestRef {
             number: 4,
             url: "u".to_owned(),
         };
-        assert_eq!(first_stage(Some(&pull)), Stage::Review);
-        assert_eq!(first_stage(None), Stage::Plan);
+        assert_eq!(first_stage(Some(&pull), false), Stage::Review);
+        assert_eq!(first_stage(Some(&pull), true), Stage::Implement);
+        assert_eq!(first_stage(None, false), Stage::Plan);
     }
 
     #[test]

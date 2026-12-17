@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -150,11 +150,21 @@ struct RawResult {
 pub struct ClaudeCode {
     model: Option<String>,
     timeout: Duration,
+    target_dir: Option<PathBuf>,
 }
 
 impl ClaudeCode {
     pub fn new(model: Option<String>, timeout: Duration) -> Self {
-        Self { model, timeout }
+        Self {
+            model,
+            timeout,
+            target_dir: None,
+        }
+    }
+
+    pub fn with_target_dir(mut self, target_dir: Option<PathBuf>) -> Self {
+        self.target_dir = target_dir;
+        self
     }
 
     pub fn run<T: DeserializeOwned>(
@@ -175,6 +185,9 @@ impl ClaudeCode {
             .args(role.allowed_tools);
         if !role.disallowed_tools.is_empty() {
             command.arg("--disallowedTools").args(role.disallowed_tools);
+        }
+        if let Some(target_dir) = &self.target_dir {
+            command.env("CARGO_TARGET_DIR", target_dir);
         }
         if let Some(model) = &self.model {
             command.args(["--model", model]);

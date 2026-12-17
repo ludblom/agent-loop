@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
 
-use super::{remove_checkout, Context, PullRequestRef, StageReport};
+use super::{feedback, remove_checkout, Context, PullRequestRef, StageReport};
 use crate::claude::Verdict;
 use crate::cli::Request;
 use crate::git;
@@ -16,9 +16,13 @@ pub fn run(context: &Context, pull: Option<u64>, report: &mut StageReport) -> Re
     let (pull, review) = match pull {
         Some(number) => {
             let pull = context.agent_pull_request(number)?;
-            let review = match context.latest_review(number)? {
-                Some((Verdict::RequestChanges, review)) => review,
-                _ => bail!("pull request #{number} has no agent-loop review that requests changes"),
+            let agent = match context.latest_review(&pull)? {
+                Some((Verdict::RequestChanges, review)) => Some(review),
+                _ => None,
+            };
+            let humans = feedback::human_reviews(&context.github, &pull, &context.bot, true)?;
+            let Some(review) = feedback::combine(agent.as_deref(), &humans) else {
+                bail!("pull request #{number} has no review feedback on its latest commit");
             };
             (Some(pull), Some(review))
         }
@@ -36,6 +40,7 @@ pub fn run(context: &Context, pull: Option<u64>, report: &mut StageReport) -> Re
         review,
         base,
         config_rev: "HEAD".to_owned(),
+        target_dir: Some(context.target_dir()),
         overrides: context.overrides.clone(),
     });
     report.cost_usd = run.total_cost_usd;

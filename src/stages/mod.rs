@@ -1,3 +1,4 @@
+pub mod feedback;
 mod implement;
 mod plan;
 mod review;
@@ -15,6 +16,7 @@ use crate::cancel;
 use crate::claude::{ClaudeCode, Role, Verdict};
 use crate::git;
 use crate::github::{AppCredentials, GitHub, Issue, PullRequest, RepoName};
+use crate::paths;
 use crate::report::{Outcome, Report};
 use crate::settings::{Overrides, Settings};
 use crate::worktree::{unique_run_id, BRANCH_PREFIX};
@@ -172,6 +174,11 @@ impl Context {
         Ok(checkout)
     }
 
+    fn target_dir(&self) -> PathBuf {
+        let repo = self.github.repo();
+        paths::target_dir(&repo.owner, &repo.name)
+    }
+
     fn task(&self) -> String {
         format!(
             "{}\n\n{}",
@@ -205,15 +212,20 @@ impl Context {
             .map(str::to_owned))
     }
 
-    fn latest_review(&self, pull: u64) -> Result<Option<(Verdict, String)>> {
+    fn latest_review(&self, pull: &PullRequest) -> Result<Option<(Verdict, String)>> {
         Ok(self
             .github
-            .reviews(pull)?
+            .reviews(pull.number)?
             .iter()
             .rev()
             .filter(|review| review.is_by(&self.bot))
-            .find_map(|review| parse_review(review.body.as_deref()?))
-            .map(|(verdict, text)| (verdict, text.to_owned())))
+            .find_map(|review| {
+                let (verdict, text) = parse_review(review.body.as_deref()?)?;
+                let current = review.commit_id.as_deref() == Some(pull.head.sha.as_str());
+                Some((verdict, text.to_owned(), current))
+            })
+            .filter(|(_, _, current)| *current)
+            .map(|(verdict, text, _)| (verdict, text)))
     }
 }
 

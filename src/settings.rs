@@ -19,6 +19,7 @@ const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 1800;
 #[serde(default, deny_unknown_fields)]
 pub struct RepoConfig {
     model: Option<String>,
+    allow_failing_baseline: bool,
     checks: Option<Vec<String>>,
     protect: Vec<String>,
     budget: BudgetConfig,
@@ -49,6 +50,7 @@ impl RepoConfig {
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub model: Option<String>,
+    pub allow_failing_baseline: bool,
     pub checks: Vec<String>,
     pub protect: Vec<String>,
     pub max_cost_usd: Option<f64>,
@@ -58,6 +60,7 @@ pub struct Overrides {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
     pub model: Option<String>,
+    pub allow_failing_baseline: bool,
     pub checks: Vec<String>,
     pub protected_paths: Vec<String>,
     pub max_cost_usd: f64,
@@ -101,6 +104,7 @@ pub fn resolve(overrides: Overrides, repo: RepoConfig) -> Result<Settings> {
 
     Ok(Settings {
         model: overrides.model.or(repo.model),
+        allow_failing_baseline: overrides.allow_failing_baseline || repo.allow_failing_baseline,
         checks,
         protected_paths,
         max_cost_usd,
@@ -135,6 +139,7 @@ mod tests {
         assert_eq!(settings.max_iterations, DEFAULT_MAX_ITERATIONS);
         assert_eq!(settings.max_review_rounds, DEFAULT_MAX_REVIEW_ROUNDS);
         assert_eq!(settings.model, None);
+        assert!(!settings.allow_failing_baseline);
     }
 
     #[test]
@@ -185,6 +190,26 @@ mod tests {
             ..Overrides::default()
         };
         assert_eq!(resolve(overrides, repo).unwrap().checks, vec!["make test"]);
+    }
+
+    #[test]
+    fn failing_baseline_can_be_allowed_by_repo_or_override() {
+        let repo = RepoConfig::parse("allow_failing_baseline = true").unwrap();
+        assert!(
+            resolve(Overrides::default(), repo)
+                .unwrap()
+                .allow_failing_baseline
+        );
+
+        let overrides = Overrides {
+            allow_failing_baseline: true,
+            ..Overrides::default()
+        };
+        assert!(
+            resolve(overrides, RepoConfig::default())
+                .unwrap()
+                .allow_failing_baseline
+        );
     }
 
     #[test]

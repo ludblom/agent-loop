@@ -11,6 +11,7 @@ use crate::settings::Settings;
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Success,
+    BaselineFailed,
     Blocked,
     NoProgress,
     IterationCap,
@@ -23,6 +24,7 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success",
+            Self::BaselineFailed => "baseline_failed",
             Self::Blocked => "blocked",
             Self::NoProgress => "no_progress",
             Self::IterationCap => "iteration_cap",

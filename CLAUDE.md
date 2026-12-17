@@ -80,12 +80,21 @@ Behaviour worth knowing:
   iterations per run, 900 s per check, 1800 s per agent run.
 - A `no_progress` stop with an empty diff includes the agent's reason, capped at
   300 characters and cut at a sentence end.
+- If a check fails in the baseline, the run stops with `baseline_failed` before
+  any agent run, unless `allow_failing_baseline = true` (repo config) or
+  `--allow-failing-baseline` is set, for tasks that fix a failing check.
+- The implement stage sets `CARGO_TARGET_DIR` to a per-repo cache,
+  `~/.cache/agent-loop/target/<owner>/<repo>`, for its checks and for Claude
+  Code's own cargo runs. `run` keeps cargo's default `target/` in the worktree.
 - Controller: an issue is eligible when it has `agent:ready` and none of
   `agent:working`, `agent:needs-human` or `agent:done`. A new job starts at
   `plan`, or at `review` if an open agent PR already closes the issue. Removing
-  `agent:ready` cancels its job. To retry, a person removes `agent:needs-human`.
-  Each issue is started at most 3 times per 24 hours. Jobs whose lease expires,
-  or whose stage ends without a report, are labelled `agent:needs-human`.
+  `agent:ready` cancels its job. If a person with write access reviewed the open
+  agent PR's latest commit ("Request changes" or "Comment"), the job starts at
+  `implement --pr` instead, with that review as input. To retry, a person
+  removes `agent:needs-human` (or `agent:done`, after reviewing the PR). Each
+  issue is started at most 3 times per 24 hours. Jobs whose lease expires, or
+  whose stage ends without a report, are labelled `agent:needs-human`.
 - Routing is the pure function `controller::pipeline::next(job, report)`. After
   review number _k_ requests changes, the job hands off to a person when
   _k_ > `max_review_rounds` (default 2), else runs implement again.
@@ -111,14 +120,20 @@ Known gaps:
 - If the controller is killed with SIGKILL, its running stages carry on as
   orphans and still post their plan, PR or review; the job then ends `lost`.
 - Cost is capped per stage run (`max_cost_usd`), not per job across stages.
-- Review comments from people on the PR are not fed to the implement stage;
-  only the agent reviewer's latest review is.
+- Human review feedback is limited to reviews on the PR's latest commit; plain
+  PR conversation comments (not part of a review) are ignored.
+- The shared target directory is never cleaned, and code from one run's build
+  scripts can leave artifacts that later runs on the same repo reuse.
 - Verified live on 2026-12-17 (poker_player#2, Claude Code 2.1.351): plan →
   implement → review → approved → `agent:done` → merged, $0.02 with Haiku.
   `implement --pr` was verified by hand on poker_player PR #6 with a
-  request-changes review posted as the App. Not yet seen live: the controller
-  routing a real change request, and the round-limit hand-off. With small,
-  clear issues the Haiku reviewer has so far always approved.
+  request-changes review posted as the App. Human review feedback was verified
+  on poker_player#7: a person's "Request changes" on PR #8 plus removing
+  `agent:done` started a job at implement, and the agent reviewer approved the
+  fix with the request in scope. The shared target dir was used. Not yet seen
+  live: the controller routing a change request from the agent reviewer, and
+  the round-limit hand-off. With small, clear issues the Haiku reviewer has so
+  far always approved.
 - The PR body rounds cost to two decimals, so cheap runs show `$0.00`.
 
 ## Test setup

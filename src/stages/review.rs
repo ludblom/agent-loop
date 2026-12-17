@@ -1,6 +1,8 @@
 use anyhow::Result;
 
-use super::{consult, remove_checkout, review_body, Context, PullRequestRef, StageReport};
+use super::{
+    consult, feedback, remove_checkout, review_body, Context, PullRequestRef, StageReport,
+};
 use crate::claude::{ReviewReply, REVIEWER};
 use crate::git;
 use crate::harness::brief;
@@ -24,7 +26,14 @@ pub fn run(context: &Context, number: u64, report: &mut StageReport) -> Result<(
     git::run(&checkout, &["checkout", "--quiet", "--detach", head])?;
 
     let plan = context.latest_plan()?;
-    let prompt = prompts::review_prompt(&context.task(), plan.as_deref(), &diff, &settings.checks);
+    let humans = feedback::human_reviews(&context.github, &pull, &context.bot, false)?;
+    let prompt = prompts::review_prompt(
+        &context.task(),
+        plan.as_deref(),
+        feedback::describe_all(&humans).as_deref(),
+        &diff,
+        &settings.checks,
+    );
     let reply: ReviewReply = consult(&checkout, &settings, &REVIEWER, &prompt, report)?;
     remove_checkout(&checkout)?;
 

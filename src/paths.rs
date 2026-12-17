@@ -12,6 +12,14 @@ pub fn default_database() -> PathBuf {
     home().join(".local/share/agent-loop/jobs.db")
 }
 
+pub fn target_dir(owner: &str, name: &str) -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home().join(".cache"));
+    cache.join("agent-loop/target").join(owner).join(name)
+}
+
 pub fn expand_home(path: &Path) -> PathBuf {
     expand(path, &home())
 }
@@ -30,6 +38,13 @@ fn expand(path: &Path, home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_dir_is_per_repository() {
+        let dir = target_dir("ludblom", "poker_player");
+        assert!(dir.ends_with("agent-loop/target/ludblom/poker_player"));
+        assert_ne!(dir, target_dir("ludblom", "other"));
+    }
 
     #[test]
     fn expands_leading_tilde_only() {
