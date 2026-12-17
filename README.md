@@ -413,3 +413,14 @@ inside a container or VM.
 
 Next steps are responding to CI failures and running stages as Kubernetes Jobs.
 See `docs/architecture.md` for the design.
+
+## License
+
+Copyright (C) 2026 Ludvig Blomkvist
+
+agent-loop is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See `LICENSE` for the full text.
