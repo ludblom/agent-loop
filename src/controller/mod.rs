@@ -1,5 +1,6 @@
 mod config;
 mod executor;
+mod pipeline;
 mod store;
 
 use std::collections::HashSet;
@@ -9,15 +10,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 
 use crate::cancel;
-use crate::github::{AppCredentials, GitHub, Issue, RepoName};
-use crate::issue::failure_comment;
+use crate::github::{quote, AppCredentials, GitHub, Issue, PullRequest, RepoName};
 use crate::labels::{DONE, NEEDS_HUMAN, READY, WORKING};
+use crate::stages::{PullRequestRef, Stage, StageReport};
+use crate::worktree::BRANCH_PREFIX;
 use config::ControllerConfig;
 use executor::{Executor, JobSpec, LocalProcess};
-use store::{Conclusion, Job, JobState, Store};
+use pipeline::Next;
+use store::{Advance, Conclusion, Job, JobState, Store};
 
 const MAX_ATTEMPTS_PER_DAY: u32 = 3;
 const DAY_SECS: i64 = 24 * 60 * 60;
@@ -84,7 +86,7 @@ impl Controller {
     }
 
     fn sync_repo(&mut self, repo: &RepoName) -> Result<()> {
-        let github = GitHub::connect(&self.credentials, repo.clone())?;
+        let github = self.github(repo)?;
         let ready = github.open_issues_labelled(READY)?;
         let ready_numbers: HashSet<u64> = ready.iter().map(|issue| issue.number).collect();
         let repo_name = repo.to_string();
@@ -96,13 +98,55 @@ impl Controller {
         }
 
         let since = now() - DAY_SECS;
+        let mut open_pulls: Option<Vec<PullRequest>> = None;
         for issue in ready.iter().filter(|issue| is_eligible(issue)) {
             if self.store.attempts_since(&repo_name, issue.number, since)? >= MAX_ATTEMPTS_PER_DAY {
                 continue;
             }
-            if let Some(id) = self.store.enqueue(&repo_name, issue.number, now())? {
-                log(format!("job {id}: queued {repo_name}#{}", issue.number));
+            let pulls = match &mut open_pulls {
+                Some(pulls) => pulls,
+                None => open_pulls.insert(github.open_pull_requests()?),
+            };
+            let existing = pulls
+                .iter()
+                .find(|pull| pull.closes_issue(issue.number, BRANCH_PREFIX))
+                .map(PullRequestRef::from);
+            let stage = first_stage(existing.as_ref());
+            if let Some(id) =
+                self.store
+                    .enqueue(&repo_name, issue.number, stage, existing.as_ref(), now())?
+            {
+                log(format!(
+                    "job {id}: queued {repo_name}#{} for {stage}",
+                    issue.number
+                ));
             }
+        }
+
+        self.track_pull_requests(&github, &repo_name)
+    }
+
+    fn track_pull_requests(&self, github: &GitHub, repo: &str) -> Result<()> {
+        for job in self.store.awaiting_merge(repo)? {
+            let Some(number) = job.pr_number else {
+                continue;
+            };
+            let pull = github.pull_request(number)?;
+            let state = match (pull.merged_at.is_some(), pull.state.as_str()) {
+                (true, _) => JobState::Merged,
+                (false, "closed") => JobState::Closed,
+                _ => continue,
+            };
+            self.store.finish(
+                job.id,
+                &conclusion(state, format!("pull request #{number}")),
+                now(),
+            )?;
+            log(format!(
+                "job {}: pull request #{number} {}",
+                job.id,
+                state.as_str()
+            ));
         }
         Ok(())
     }
@@ -117,14 +161,11 @@ impl Controller {
         } else {
             self.store.finish(
                 job.id,
-                &Conclusion {
-                    state: JobState::Cancelled,
-                    detail: format!("`{READY}` was removed"),
-                    pull_request: None,
-                    cost_usd: 0.0,
-                },
+                &conclusion(JobState::Cancelled, format!("`{READY}` was removed")),
                 now(),
-            )
+            )?;
+            self.github(&job.repo.parse()?)?
+                .remove_label(job.issue, WORKING)
         }
     }
 
@@ -147,48 +188,128 @@ impl Controller {
             {
                 continue;
             }
+            if let Err(error) = self.mark_working(&job) {
+                log(format!("job {}: could not label: {error:#}", job.id));
+            }
             let spec = JobSpec {
                 id: job.id,
                 repo: &job.repo,
                 issue: job.issue,
+                stage: job.stage,
+                pull_request: job.pr_number,
             };
             match self.executor.start(&spec) {
                 Ok(()) => log(format!(
-                    "job {}: started {}#{}",
-                    job.id, job.repo, job.issue
+                    "job {}: started {} on {}#{}",
+                    job.id, job.stage, job.repo, job.issue
                 )),
-                Err(error) => self.store.finish(
-                    job.id,
-                    &failed(format!("could not start: {error:#}")),
-                    now(),
-                )?,
+                Err(error) => {
+                    let reason = format!("could not start: {error:#}");
+                    self.store.finish(
+                        job.id,
+                        &conclusion(JobState::Failed, reason.clone()),
+                        now(),
+                    )?;
+                    self.hand_to_human(&job, &reason)?;
+                }
             }
         }
         Ok(())
     }
 
     fn collect_finished(&mut self) -> Result<()> {
-        let active = self.store.active_jobs()?;
         for finished in self.executor.collect_finished()? {
-            let conclusion = conclude(&finished.report);
-            self.store.finish(finished.id, &conclusion, now())?;
+            let job = self.store.job(finished.id)?;
+            let report = serde_json::from_str::<StageReport>(&finished.report).ok();
+            let cost_usd = report.as_ref().map_or(0.0, |report| report.cost_usd);
+            let next = pipeline::next(&job, report.as_ref());
             log(format!(
-                "job {}: {} ({}) ${:.2}",
-                finished.id,
-                conclusion.state.as_str(),
-                conclusion
-                    .pull_request
-                    .as_deref()
-                    .unwrap_or(&conclusion.detail),
-                conclusion.cost_usd
+                "job {}: {} finished, ${cost_usd:.2}, next: {next:?}",
+                job.id, job.stage
             ));
-            if conclusion.state == JobState::Failed {
-                if let Some(job) = active.iter().find(|job| job.id == finished.id) {
-                    self.hand_to_human(job, &conclusion.detail)?;
-                }
+            if let Err(error) = self.apply(&job, next, cost_usd, report.as_ref()) {
+                log(format!("job {}: {error:#}", job.id));
             }
         }
         Ok(())
+    }
+
+    fn apply(
+        &self,
+        job: &Job,
+        next: Next,
+        cost_usd: f64,
+        report: Option<&StageReport>,
+    ) -> Result<()> {
+        let detail = report
+            .map(|report| report.detail.clone())
+            .unwrap_or_default();
+        match next {
+            Next::Queue {
+                stage,
+                pull_request,
+                review_rounds,
+            } => self.store.advance(
+                job.id,
+                &Advance {
+                    stage,
+                    pull_request,
+                    review_rounds,
+                    detail,
+                    cost_usd,
+                },
+                now(),
+            ),
+            Next::Done => {
+                self.store.finish(
+                    job.id,
+                    &Conclusion {
+                        state: JobState::Done,
+                        detail,
+                        cost_usd,
+                    },
+                    now(),
+                )?;
+                self.mark_done(job)
+            }
+            Next::NeedsHuman(reason) => {
+                self.store.finish(
+                    job.id,
+                    &Conclusion {
+                        state: JobState::NeedsHuman,
+                        detail: reason.clone(),
+                        cost_usd,
+                    },
+                    now(),
+                )?;
+                self.hand_to_human(job, &reason)
+            }
+            Next::Cancelled => {
+                self.store.finish(
+                    job.id,
+                    &Conclusion {
+                        state: JobState::Cancelled,
+                        detail: "cancelled".to_owned(),
+                        cost_usd,
+                    },
+                    now(),
+                )?;
+                self.github(&job.repo.parse()?)?
+                    .remove_label(job.issue, WORKING)
+            }
+            Next::Failed(reason) => {
+                self.store.finish(
+                    job.id,
+                    &Conclusion {
+                        state: JobState::Failed,
+                        detail: reason.clone(),
+                        cost_usd,
+                    },
+                    now(),
+                )?;
+                self.hand_to_human(job, &reason)
+            }
+        }
     }
 
     fn release_lost_jobs(&mut self) -> Result<()> {
@@ -198,7 +319,11 @@ impl Controller {
                 continue;
             }
             let reason = "the controller lost track of this job, for example after a restart";
-            self.store.finish(job.id, &lost(reason), now())?;
+            self.store.finish(
+                job.id,
+                &conclusion(JobState::Lost, reason.to_owned()),
+                now(),
+            )?;
             log(format!("job {}: lost", job.id));
             self.hand_to_human(&job, reason)?;
         }
@@ -213,11 +338,27 @@ impl Controller {
         Ok(())
     }
 
+    fn mark_working(&self, job: &Job) -> Result<()> {
+        self.github(&job.repo.parse()?)?
+            .add_label(job.issue, WORKING)
+    }
+
+    fn mark_done(&self, job: &Job) -> Result<()> {
+        let github = self.github(&job.repo.parse()?)?;
+        github.remove_label(job.issue, WORKING)?;
+        github.add_label(job.issue, DONE)?;
+        github.comment(job.issue, &done_comment(job))
+    }
+
     fn hand_to_human(&self, job: &Job, reason: &str) -> Result<()> {
-        let github = GitHub::connect(&self.credentials, job.repo.parse()?)?;
+        let github = self.github(&job.repo.parse()?)?;
         github.remove_label(job.issue, WORKING)?;
         github.add_label(job.issue, NEEDS_HUMAN)?;
-        github.comment(job.issue, &failure_comment(reason))
+        github.comment(job.issue, &failure_comment(reason, job.pr_number))
+    }
+
+    fn github(&self, repo: &RepoName) -> Result<GitHub> {
+        GitHub::connect(&self.credentials, repo.clone())
     }
 
     fn lease_until(&self) -> i64 {
@@ -248,52 +389,41 @@ fn is_eligible(issue: &Issue) -> bool {
         .any(|label| issue.has_label(label))
 }
 
-#[derive(Deserialize)]
-struct JobReport {
-    pull_request: Option<String>,
-    #[serde(default)]
-    cancelled: bool,
-    error: Option<String>,
-    run: Option<RunSummary>,
+fn first_stage(existing_pull: Option<&PullRequestRef>) -> Stage {
+    match existing_pull {
+        Some(_) => Stage::Review,
+        None => Stage::Plan,
+    }
 }
 
-#[derive(Deserialize)]
-struct RunSummary {
-    total_cost_usd: f64,
+fn done_comment(job: &Job) -> String {
+    let pull = job.pr_number.map_or_else(
+        || "The pull request".to_owned(),
+        |n| format!("Draft pull request #{n}"),
+    );
+    format!(
+        "agent-loop's reviewer approved the change. {pull} is ready for a person to review: \
+         mark it ready for review and merge it if it looks right."
+    )
 }
 
-fn conclude(report: &str) -> Conclusion {
-    let Ok(report) = serde_json::from_str::<JobReport>(report) else {
-        return failed("the job ended without a report".to_owned());
-    };
-    let cost_usd = report.run.map_or(0.0, |run| run.total_cost_usd);
-    let (state, detail) = match (report.pull_request.clone(), report.cancelled) {
-        (Some(_), _) => (JobState::PrOpen, String::new()),
-        (None, true) => (JobState::Cancelled, "cancelled".to_owned()),
-        (None, false) => (JobState::NeedsHuman, report.error.unwrap_or_default()),
-    };
+fn failure_comment(reason: &str, pull: Option<u64>) -> String {
+    let mut comment = format!(
+        "agent-loop stopped without finishing this issue, so a person needs to take a look.\n\n{}\n",
+        quote(reason)
+    );
+    if let Some(pull) = pull {
+        comment.push_str(&format!(
+            "\nThe work so far is in draft pull request #{pull}.\n"
+        ));
+    }
+    comment
+}
+
+fn conclusion(state: JobState, detail: String) -> Conclusion {
     Conclusion {
         state,
         detail,
-        pull_request: report.pull_request,
-        cost_usd,
-    }
-}
-
-fn failed(detail: String) -> Conclusion {
-    Conclusion {
-        state: JobState::Failed,
-        detail,
-        pull_request: None,
-        cost_usd: 0.0,
-    }
-}
-
-fn lost(detail: &str) -> Conclusion {
-    Conclusion {
-        state: JobState::Lost,
-        detail: detail.to_owned(),
-        pull_request: None,
         cost_usd: 0.0,
     }
 }
@@ -346,22 +476,31 @@ mod tests {
     }
 
     #[test]
-    fn concludes_from_job_reports() {
-        let pr = conclude(
-            r#"{"pull_request": "https://x/pull/5", "cancelled": false, "error": null,
-                "run": {"total_cost_usd": 0.5}}"#,
-        );
-        assert_eq!(pr.state, JobState::PrOpen);
-        assert_eq!(pr.pull_request.as_deref(), Some("https://x/pull/5"));
-        assert_eq!(pr.cost_usd, 0.5);
+    fn existing_agent_pull_request_starts_at_review() {
+        let pull = PullRequestRef {
+            number: 4,
+            url: "u".to_owned(),
+        };
+        assert_eq!(first_stage(Some(&pull)), Stage::Review);
+        assert_eq!(first_stage(None), Stage::Plan);
+    }
 
-        let blocked = conclude(r#"{"pull_request": null, "error": "`blocked`: why", "run": null}"#);
-        assert_eq!(blocked.state, JobState::NeedsHuman);
-        assert_eq!(blocked.detail, "`blocked`: why");
+    #[test]
+    fn failure_comment_quotes_reason_and_links_the_pull_request() {
+        let comment = failure_comment("`blocked`: ask @owner", Some(9));
+        assert!(comment.contains("\n\n> `blocked`: ask @\u{200B}owner"));
+        assert!(comment.ends_with("draft pull request #9.\n"));
+        assert!(!failure_comment("x", None).contains("pull request"));
+    }
 
-        let cancelled = conclude(r#"{"pull_request": null, "cancelled": true, "error": "x"}"#);
-        assert_eq!(cancelled.state, JobState::Cancelled);
-
-        assert_eq!(conclude("").state, JobState::Failed);
+    #[test]
+    fn reports_round_trip_through_json() {
+        let text = r#"{"stage": "review", "repository": "o/r", "issue": 3,
+            "outcome": "success", "detail": "ok", "cost_usd": 0.2,
+            "pull_request": {"number": 7, "url": "u"}, "verdict": "approve",
+            "max_review_rounds": 2, "run": null}"#;
+        let report: StageReport = serde_json::from_str(text).unwrap();
+        assert_eq!(report.stage, Stage::Review);
+        assert_eq!(report.pull_request.unwrap().number, 7);
     }
 }

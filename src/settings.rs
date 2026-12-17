@@ -1,5 +1,9 @@
+use std::path::Path;
+
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::git;
 
 pub const REPO_CONFIG_PATH: &str = ".agent-loop/config.toml";
 
@@ -7,6 +11,7 @@ const ALWAYS_PROTECTED: &str = ".agent-loop/";
 const DEFAULT_CHECKS: [&str; 2] = ["cargo build --all-targets", "cargo test"];
 const DEFAULT_MAX_COST_USD: f64 = 5.0;
 const DEFAULT_MAX_ITERATIONS: u32 = 5;
+const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 2;
 const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 900;
 const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 1800;
 
@@ -25,6 +30,7 @@ pub struct RepoConfig {
 struct BudgetConfig {
     max_cost_usd: Option<f64>,
     max_iterations: Option<u32>,
+    max_review_rounds: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,8 +62,17 @@ pub struct Settings {
     pub protected_paths: Vec<String>,
     pub max_cost_usd: f64,
     pub max_iterations: u32,
+    pub max_review_rounds: u32,
     pub check_timeout_secs: u64,
     pub agent_timeout_secs: u64,
+}
+
+pub fn load(repo: &Path, rev: &str, overrides: Overrides) -> Result<Settings> {
+    let repo_config = match git::file_at(repo, rev, REPO_CONFIG_PATH)? {
+        Some(text) => RepoConfig::parse(&text)?,
+        None => RepoConfig::default(),
+    };
+    resolve(overrides, repo_config)
 }
 
 pub fn resolve(overrides: Overrides, repo: RepoConfig) -> Result<Settings> {
@@ -93,6 +108,10 @@ pub fn resolve(overrides: Overrides, repo: RepoConfig) -> Result<Settings> {
             .max_iterations
             .or(repo.budget.max_iterations)
             .unwrap_or(DEFAULT_MAX_ITERATIONS),
+        max_review_rounds: repo
+            .budget
+            .max_review_rounds
+            .unwrap_or(DEFAULT_MAX_REVIEW_ROUNDS),
         check_timeout_secs: repo
             .timeouts
             .check_secs
@@ -114,6 +133,7 @@ mod tests {
         assert_eq!(settings.checks, DEFAULT_CHECKS.map(String::from));
         assert_eq!(settings.protected_paths, vec![ALWAYS_PROTECTED]);
         assert_eq!(settings.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert_eq!(settings.max_review_rounds, DEFAULT_MAX_REVIEW_ROUNDS);
         assert_eq!(settings.model, None);
     }
 
@@ -128,6 +148,7 @@ mod tests {
             [budget]
             max_cost_usd = 2.0
             max_iterations = 3
+            max_review_rounds = 4
 
             [timeouts]
             check_secs = 60
@@ -151,6 +172,7 @@ mod tests {
         );
         assert_eq!(settings.max_cost_usd, 2.0);
         assert_eq!(settings.max_iterations, 7);
+        assert_eq!(settings.max_review_rounds, 4);
         assert_eq!(settings.check_timeout_secs, 60);
         assert_eq!(settings.agent_timeout_secs, DEFAULT_AGENT_TIMEOUT_SECS);
     }

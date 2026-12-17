@@ -4,12 +4,12 @@ use anyhow::Result;
 
 use crate::cancel;
 use crate::checks::{self, CheckRun, TestCounts};
-use crate::claude::{AgentReply, AgentStatus, ClaudeCode};
+use crate::claude::{AgentReply, AgentStatus, ClaudeCode, IMPLEMENTER};
 use crate::cli::Request;
 use crate::guardrails::{guardrail_violations, Evidence, Violation};
-use crate::prompts;
+use crate::prompts::{self, Assignment};
 use crate::report::{IterationRecord, Outcome, Report};
-use crate::settings::{self, RepoConfig, Settings, REPO_CONFIG_PATH};
+use crate::settings::{self, Settings};
 use crate::worktree::Worktree;
 
 const MIN_BUDGET_USD: f64 = 0.01;
@@ -60,14 +60,23 @@ fn drive(request: &Request, report: &mut Report) -> Result<Stop> {
     report.branch = Some(worktree.branch.clone());
     report.worktree = Some(worktree.path.clone());
 
-    let settings = load_settings(request, &worktree)?;
+    let settings = settings::load(
+        &request.repo,
+        &request.config_rev,
+        request.overrides.clone(),
+    )?;
     report.settings = Some(settings.clone());
 
     let baseline =
         checks::run_all(&worktree.path, &settings.checks, check_timeout(&settings))?.tests;
     report.baseline_tests = Some(baseline);
 
-    let stop = iterate(&request.task, &settings, &worktree, baseline, report)?;
+    let assignment = Assignment {
+        task: &request.task,
+        plan: request.plan.as_deref(),
+        review: request.review.as_deref(),
+    };
+    let stop = iterate(&assignment, &settings, &worktree, baseline, report)?;
     if stop.outcome == Outcome::Success {
         worktree.remove()?;
         report.worktree = None;
@@ -75,16 +84,8 @@ fn drive(request: &Request, report: &mut Report) -> Result<Stop> {
     Ok(stop)
 }
 
-fn load_settings(request: &Request, worktree: &Worktree) -> Result<Settings> {
-    let repo_config = match worktree.file_at_base(REPO_CONFIG_PATH)? {
-        Some(text) => RepoConfig::parse(&text)?,
-        None => RepoConfig::default(),
-    };
-    settings::resolve(request.overrides.clone(), repo_config)
-}
-
 fn iterate(
-    task: &str,
+    assignment: &Assignment,
     settings: &Settings,
     worktree: &Worktree,
     baseline: TestCounts,
@@ -95,7 +96,8 @@ fn iterate(
         Duration::from_secs(settings.agent_timeout_secs),
     );
     let mut session: Option<String> = None;
-    let mut prompt = prompts::initial_prompt(task, &settings.checks, &settings.protected_paths);
+    let mut prompt =
+        prompts::initial_prompt(assignment, &settings.checks, &settings.protected_paths);
     let mut previous_diff = String::new();
 
     for number in 1..=settings.max_iterations {
@@ -104,7 +106,13 @@ fn iterate(
             return Ok(cost_cap(settings));
         }
 
-        let invocation = claude.run(&worktree.path, &prompt, session.as_deref(), budget)?;
+        let invocation = claude.run::<AgentReply>(
+            &worktree.path,
+            &IMPLEMENTER,
+            &prompt,
+            session.as_deref(),
+            budget,
+        )?;
         report.total_cost_usd += invocation.cost_usd;
         session = Some(invocation.session_id);
 
@@ -226,7 +234,7 @@ fn commit_message(summary: &str) -> String {
     format!("agent-loop: {subject}\n\n{summary}")
 }
 
-fn brief(text: &str) -> String {
+pub fn brief(text: &str) -> String {
     let paragraph = text.trim().split("\n\n").next().unwrap_or_default();
     let words = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     if words.chars().count() <= MAX_REASON_CHARS {

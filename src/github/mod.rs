@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
 use ureq::http::StatusCode;
 
@@ -65,30 +65,77 @@ impl Issue {
     }
 }
 
+const PAGE_SIZE: usize = 100;
+
 #[derive(Debug, Deserialize)]
 pub struct PullRequest {
     pub number: u64,
     pub html_url: String,
     #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    #[serde(default)]
     body: Option<String>,
-    head: Option<Head>,
+    pub head: Branch,
+    pub base: Branch,
 }
 
 #[derive(Debug, Deserialize)]
-struct Head {
+pub struct Branch {
     #[serde(rename = "ref")]
-    name: String,
+    pub name: String,
+    pub sha: String,
+    repo: Option<BranchRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchRepo {
+    full_name: String,
 }
 
 impl PullRequest {
     pub fn closes_issue(&self, issue: u64, branch_prefix: &str) -> bool {
-        let from_agent = self
-            .head
-            .as_ref()
-            .is_some_and(|head| head.name.starts_with(branch_prefix));
         let first_line = self.body.as_deref().and_then(|body| body.lines().next());
-        from_agent && first_line == Some(format!("Closes #{issue}").as_str())
+        self.is_from_agent(branch_prefix) && first_line == Some(format!("Closes #{issue}").as_str())
     }
+
+    pub fn is_from_agent(&self, branch_prefix: &str) -> bool {
+        let same_repo = match (&self.head.repo, &self.base.repo) {
+            (Some(head), Some(base)) => head.full_name == base.full_name,
+            _ => false,
+        };
+        same_repo && self.head.name.starts_with(branch_prefix)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Author {
+    pub login: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Comment {
+    pub body: Option<String>,
+    pub user: Option<Author>,
+}
+
+impl Comment {
+    pub fn is_by(&self, login: &str) -> bool {
+        self.user.as_ref().is_some_and(|user| user.login == login)
+    }
+}
+
+pub fn quote(text: &str) -> String {
+    defuse_mentions(text)
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn defuse_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
 }
 
 pub struct NewPullRequest<'a> {
@@ -109,6 +156,10 @@ impl GitHub {
         let api = Api::new();
         let token = credentials.installation_token(&api, &repo)?;
         Ok(Self { api, token, repo })
+    }
+
+    pub fn bot_login(&self, credentials: &AppCredentials) -> Result<String> {
+        credentials.bot_login(&self.api)
     }
 
     pub fn token(&self) -> &InstallationToken {
@@ -145,6 +196,47 @@ impl GitHub {
             &format!("/repos/{}/pulls?state=open&per_page=100", self.repo),
             self.token.secret(),
         )
+    }
+
+    pub fn pull_request(&self, number: u64) -> Result<PullRequest> {
+        self.api.get(
+            &format!("/repos/{}/pulls/{number}", self.repo),
+            self.token.secret(),
+        )
+    }
+
+    pub fn issue_comments(&self, issue: u64) -> Result<Vec<Comment>> {
+        self.all_pages(&format!("/repos/{}/issues/{issue}/comments", self.repo))
+    }
+
+    pub fn reviews(&self, pull: u64) -> Result<Vec<Comment>> {
+        self.all_pages(&format!("/repos/{}/pulls/{pull}/reviews", self.repo))
+    }
+
+    pub fn post_review(&self, pull: u64, commit: &str, body: &str) -> Result<()> {
+        self.api
+            .post::<IgnoredAny>(
+                &format!("/repos/{}/pulls/{pull}/reviews", self.repo),
+                self.token.secret(),
+                &serde_json::json!({ "commit_id": commit, "body": body, "event": "COMMENT" }),
+            )
+            .map(drop)
+    }
+
+    fn all_pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        for page in 1.. {
+            let batch: Vec<T> = self.api.get(
+                &format!("{path}?per_page={PAGE_SIZE}&page={page}"),
+                self.token.secret(),
+            )?;
+            let last = batch.len() < PAGE_SIZE;
+            items.extend(batch);
+            if last {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     pub fn add_label(&self, issue: u64, label: &str) -> Result<()> {
@@ -202,16 +294,34 @@ mod tests {
         assert_eq!(repo.to_string(), "ludblom/agent-loop-sandbox");
     }
 
+    fn pull_request(head_repo: &str) -> PullRequest {
+        serde_json::from_value(serde_json::json!({
+            "number": 5, "html_url": "u", "state": "open", "body": "Closes #1\n\nSummary",
+            "head": {"ref": "agent-loop/123-4", "sha": "abc", "repo": {"full_name": head_repo}},
+            "base": {"ref": "main", "sha": "def", "repo": {"full_name": "o/r"}}
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn recognises_agent_pull_request_for_issue() {
-        let pull: PullRequest = serde_json::from_str(
-            r#"{"number": 5, "html_url": "u", "body": "Closes #1\n\nSummary",
-                "head": {"ref": "agent-loop/123-4"}}"#,
-        )
-        .unwrap();
+        let pull = pull_request("o/r");
         assert!(pull.closes_issue(1, "agent-loop/"));
         assert!(!pull.closes_issue(11, "agent-loop/"));
         assert!(!pull.closes_issue(1, "other/"));
+    }
+
+    #[test]
+    fn pull_request_from_fork_is_not_the_agents() {
+        assert!(!pull_request("fork/r").is_from_agent("agent-loop/"));
+    }
+
+    #[test]
+    fn quote_prefixes_lines_and_defuses_mentions() {
+        assert_eq!(
+            quote("ping @ludblom\nbye"),
+            "> ping @\u{200B}ludblom\n> bye"
+        );
     }
 
     #[test]

@@ -30,18 +30,23 @@ loop.
 
 ## Current state
 
-Steps 1–3 of the roadmap are done. Subcommands:
+Steps 1–4 of the roadmap are done. Subcommands:
 
 - `run`: a task on a local repository; commits to a new `agent-loop/<id>`
   branch.
-- `issue <owner/repo> <number>`: works on a GitHub issue as the GitHub App.
-  Clones the repo fresh, runs the loop, pushes and opens a draft PR that starts
-  with `Closes #<n>`. Labels the issue `agent:working` while running, then
-  `agent:done` (temporary until the review stage exists) or `agent:needs-human`
-  with a comment. Skips the run if an open agent PR already closes the issue.
+- `plan`, `implement [--pr <n>]`, `review --pr <n>`: the stages for a GitHub
+  issue, run as the GitHub App in a fresh clone. `plan` posts a plan comment,
+  `implement` opens a draft PR that starts with `Closes #<n>` (or, with `--pr`,
+  pushes a fix for the latest review to that PR), `review` posts a PR review.
+  Stages print a JSON report and never touch labels.
+- `scripts/add-repo.sh <owner/repo>`: onboards a repo (App installation check,
+  labels, a PR adding `.agent-loop/config.toml`, controller config entry). The
+  installation check signs an App JWT with `openssl`, because `gh`'s OAuth token
+  cannot list App installations.
 - `controller`: polls the repos in `~/.config/agent-loop/config.toml` for
-  `agent:ready` and runs `agent-loop issue` as a child process per job, reading
-  its JSON report from stdout.
+  `agent:ready`, runs one stage at a time per job as a child process, routes
+  plan → implement → review (→ implement → review, bounded by
+  `max_review_rounds`) and owns all labels and issue comments.
 
 Modules:
 
@@ -50,7 +55,7 @@ Modules:
 | `cli`         | Subcommands and their arguments                                                  |
 | `settings`    | `.agent-loop/config.toml` merged with CLI overrides                              |
 | `harness`     | The loop and its stop conditions                                                 |
-| `claude`      | Invoking `claude -p` with the tool allowlist and reply schema                    |
+| `claude`      | Invoking `claude -p`; a `Role` per stage holds its tools and reply schema        |
 | `checks`      | Running checks, parsing `cargo test` counts                                      |
 | `guardrails`  | Guardrail violations                                                             |
 | `prompts`     | Prompt builders                                                                  |
@@ -59,28 +64,43 @@ Modules:
 | `worktree`    | Worktree, diff, commit; `BRANCH_PREFIX`                                          |
 | `git`         | Git commands, authenticated clone and push (token via env vars, never in URLs)   |
 | `github/`     | App JWT and installation tokens, REST calls via `ureq`                           |
-| `issue`       | The issue flow, PR body and comments                                             |
-| `controller/` | The reconcile loop, its config, the SQLite job store, the `Executor` trait       |
+| `stages/`     | The plan, implement and review stages, plan/review markers, the stage report     |
+| `controller/` | The reconcile loop, `pipeline::next` routing, config, SQLite store, `Executor`   |
 | `labels`      | The `agent:*` label names                                                        |
 | `paths`       | Default file locations                                                           |
 | `report`      | The JSON report                                                                  |
 
 Behaviour worth knowing:
 
-- The repo config is read from the base commit with `git show`, never from the
-  worktree. `.agent-loop/` is always protected, unknown config keys are errors,
-  and an empty `checks` list is refused.
+- The repo config is read with `git show` from the base commit (`run`) or the
+  default branch (stages), never from the worktree. `.agent-loop/` is always
+  protected, unknown config keys are errors, and an empty `checks` list is
+  refused.
 - Defaults: checks `cargo build --all-targets` and `cargo test`, $5 and 5
   iterations per run, 900 s per check, 1800 s per agent run.
 - A `no_progress` stop with an empty diff includes the agent's reason, capped at
   300 characters and cut at a sentence end.
 - Controller: an issue is eligible when it has `agent:ready` and none of
-  `agent:working`, `agent:needs-human` or `agent:done`. Removing `agent:ready`
-  cancels its job. To retry, a person removes `agent:needs-human`. Each issue is
-  started at most 3 times per 24 hours. Jobs whose lease expires, or that end
-  without a report, are labelled `agent:needs-human`.
+  `agent:working`, `agent:needs-human` or `agent:done`. A new job starts at
+  `plan`, or at `review` if an open agent PR already closes the issue. Removing
+  `agent:ready` cancels its job. To retry, a person removes `agent:needs-human`.
+  Each issue is started at most 3 times per 24 hours. Jobs whose lease expires,
+  or whose stage ends without a report, are labelled `agent:needs-human`.
+- Routing is the pure function `controller::pipeline::next(job, report)`. After
+  review number _k_ requests changes, the job hands off to a person when
+  _k_ > `max_review_rounds` (default 2), else runs implement again.
+- `agent:done` means the agent reviewer approved; the PR stays a draft until
+  the CI stage exists. Done jobs become `merged` or `closed` when the PR does.
+- Plans and reviews are found by a marker on their first line
+  (`<!-- agent-loop:plan -->`, `<!-- agent-loop:review <verdict> -->`) and only
+  trusted when posted by the App's `<slug>[bot]` login. The App cannot approve
+  its own PR, so reviews are posted with event `COMMENT`.
+- Plan and review run Claude Code with read-only tools; the stage fails if the
+  checkout is dirty or HEAD moved afterwards.
 - Job state is in SQLite at `~/.local/share/agent-loop/jobs.db` (`jobs` and
   `events` tables); a partial unique index allows one active job per issue.
+  Schema changes go in `MIGRATIONS` in `controller/store.rs`, tracked by
+  `PRAGMA user_version`.
 - Verified against Claude Code 2.1.348: `--json-schema` output arrives in
   `structured_output`, `total_cost_usd` on a `--resume` run is per invocation,
   and permission patterns use the space form, e.g. `Bash(cargo test *)`.
@@ -88,25 +108,32 @@ Behaviour worth knowing:
 Known gaps:
 
 - A cancelled job's cost is not recorded (it is killed before it reports).
-- If the controller is killed with SIGKILL, its running jobs carry on as orphans
-  and still set their own labels.
-- Nothing tracks whether an agent PR is merged or closed yet.
+- If the controller is killed with SIGKILL, its running stages carry on as
+  orphans and still post their plan, PR or review; the job then ends `lost`.
+- Cost is capped per stage run (`max_cost_usd`), not per job across stages.
+- Review comments from people on the PR are not fed to the implement stage;
+  only the agent reviewer's latest review is.
+- The plan → implement → review loop has not yet been run end to end against
+  the test repo.
 - The PR body rounds cost to two decimals, so cheap runs show `$0.00`.
 
 ## Test setup
 
-- Sandbox repo: `ludblom/agent-loop-sandbox` (private, local copy at
-  `~/repo/agent-loop-sandbox`), a small INI parser crate (`inikit`) with the
-  `agent:*` labels. Its `.agent-loop/config.toml` uses Haiku with a $0.50 cap
-  and protects `tests/` and `.github/`.
+- Test repo: `ludblom/poker_player` (private, default branch `master`, local
+  copy at `~/repo/poker_player`), a Rust 2024 binary crate that is meant to
+  become a poker game: a table of 8, 7 of them bots of varying skill. Onboarded
+  with `scripts/add-repo.sh`. Its `.agent-loop/config.toml` uses Haiku with a
+  $0.50 cap per stage, checks build, test and clippy (`-D warnings`), and
+  protects `.github/`. The old sandbox `ludblom/agent-loop-sandbox` was deleted.
 - Before filing a test issue, check against the code that it really needs a
   change; several suggested issues turned out to be already handled.
-- GitHub App `agent-loop-ludblom`, App ID 6250338, installed on the sandbox
-  only. Key at `~/.config/agent-loop/app.pem`.
-- The controller config at `~/.config/agent-loop/config.toml` polls every 15 s
-  for testing. The user may already have a controller running.
-- GitHub Actions is blocked on the account, so the sandbox CI workflow is
-  disabled.
+- GitHub App `agent-loop-personal`, App ID 6265318 (created 2026-12-17 to
+  replace the deleted `agent-loop-ludblom`). Key at
+  `~/.config/agent-loop/app.pem`.
+- The controller config at `~/.config/agent-loop/config.toml` watches
+  `poker_player` and polls every 60 s. The user may already have a controller
+  running.
+- GitHub Actions is blocked on the account, so test repos have no CI.
 - The `sqlite3` CLI is not installed; inspect the job database with Python.
 
 ## Conventions
@@ -137,9 +164,9 @@ Known gaps:
 3. (Done) Controller: poll for `agent:ready`, job state machine in SQLite with
    leases and idempotent steps, labels mirroring the state, and an `Executor`
    trait with a local process implementation.
-4. Plan and review stages, with the review/implement loop bounded by round
-   count. Move `agent:done` to after review, and track whether agent PRs are
-   merged or closed.
+4. (Done) Plan and review stages, with the review/implement loop bounded by
+   round count. Move `agent:done` to after review, and track whether agent PRs
+   are merged or closed.
 5. CI stage: watch CI on the agent's PR and run ci-fix on failures, bounded by
    round count. When green and approved, mark the PR ready for review and assign
    a person. Check first whether the GitHub Actions block is resolved.

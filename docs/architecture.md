@@ -80,6 +80,11 @@ read-only, and judges the diff against the issue, so it does not share the
 implementer's blind spots. It is an extra guardrail, not a replacement for the
 harness checks.
 
+GitHub does not let an App approve or request changes on a pull request it
+opened, so the reviewer posts a `COMMENT` review whose hidden first-line marker
+carries the verdict. Plans use a marker too. Stages trust a plan or review only
+when the App's own bot account posted it.
+
 All verification stays with the harness: checks, test-count baseline,
 `#[ignore]` detection, protected paths. A stage's claim of success is never
 trusted.
@@ -147,8 +152,8 @@ max_cost_usd = 5.0
 max_iterations = 5
 ```
 
-The review and CI stages will add `max_review_rounds` and `max_ci_rounds` to
-`[budget]`. The full list of current keys is in the README.
+The review stage added `max_review_rounds` to `[budget]`; the CI stage will add
+`max_ci_rounds`. The full list of current keys is in the README.
 
 The repo config is always read from the default branch, never from an agent's
 branch, and `.agent-loop/` is always protected. Otherwise an agent could "fix" a

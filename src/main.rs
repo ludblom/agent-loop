@@ -7,13 +7,13 @@ mod git;
 mod github;
 mod guardrails;
 mod harness;
-mod issue;
 mod labels;
 mod paths;
 mod process;
 mod prompts;
 mod report;
 mod settings;
+mod stages;
 mod worktree;
 
 use std::process::ExitCode;
@@ -39,10 +39,9 @@ fn main() -> ExitCode {
             };
             emit(&report, report.succeeded())
         }
-        Command::Issue(args) => {
-            let report = issue::run(args.into_request());
-            emit(&report, report.succeeded())
-        }
+        Command::Plan(args) => stage(args.into_request()),
+        Command::Implement(args) => stage(args.into_request()),
+        Command::Review(args) => stage(args.into_request()),
         Command::Controller(args) => match controller::run(&args.config_path()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -51,6 +50,11 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+fn stage(request: stages::StageRequest) -> ExitCode {
+    let report = stages::run(request);
+    emit(&report, report.succeeded())
 }
 
 fn emit(report: &impl Serialize, succeeded: bool) -> ExitCode {

@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::github::RepoName;
-use crate::issue::IssueRequest;
 use crate::paths;
 use crate::settings::Overrides;
+use crate::stages::{Stage, StageRequest};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -23,8 +23,12 @@ pub struct Cli {
 pub enum Command {
     /// Work on a task in a local repository and commit the result to a new branch.
     Run(RunArgs),
-    /// Work on a GitHub issue as the GitHub App and open a draft pull request.
-    Issue(IssueArgs),
+    /// Plan a GitHub issue and post the plan as an issue comment.
+    Plan(PlanArgs),
+    /// Implement a GitHub issue: open a draft pull request, or with --pr address its review.
+    Implement(ImplementArgs),
+    /// Review an agent pull request for a GitHub issue and post the verdict as a PR review.
+    Review(ReviewArgs),
     /// Watch repositories for issues labelled `agent:ready` and work on them.
     Controller(ControllerArgs),
 }
@@ -69,7 +73,33 @@ pub struct RunArgs {
 }
 
 #[derive(clap::Args, Debug)]
-pub struct IssueArgs {
+pub struct PlanArgs {
+    #[command(flatten)]
+    issue: IssueArgs,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ImplementArgs {
+    #[command(flatten)]
+    issue: IssueArgs,
+
+    /// Agent pull request to continue: address its latest agent-loop review.
+    #[arg(long)]
+    pr: Option<u64>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ReviewArgs {
+    #[command(flatten)]
+    issue: IssueArgs,
+
+    /// Agent pull request to review.
+    #[arg(long)]
+    pr: u64,
+}
+
+#[derive(clap::Args, Debug)]
+struct IssueArgs {
     /// Repository as owner/name.
     repo: RepoName,
 
@@ -114,7 +144,10 @@ struct OverrideArgs {
 pub struct Request {
     pub repo: PathBuf,
     pub task: String,
+    pub plan: Option<String>,
+    pub review: Option<String>,
     pub base: String,
+    pub config_rev: String,
     pub overrides: Overrides,
 }
 
@@ -134,17 +167,40 @@ impl RunArgs {
         Ok(Request {
             repo,
             task,
+            plan: None,
+            review: None,
+            config_rev: self.base.clone(),
             base: self.base,
             overrides: self.overrides.into(),
         })
     }
 }
 
+impl PlanArgs {
+    pub fn into_request(self) -> StageRequest {
+        self.issue.into_request(Stage::Plan, None)
+    }
+}
+
+impl ImplementArgs {
+    pub fn into_request(self) -> StageRequest {
+        self.issue.into_request(Stage::Implement, self.pr)
+    }
+}
+
+impl ReviewArgs {
+    pub fn into_request(self) -> StageRequest {
+        self.issue.into_request(Stage::Review, Some(self.pr))
+    }
+}
+
 impl IssueArgs {
-    pub fn into_request(self) -> IssueRequest {
-        IssueRequest {
+    fn into_request(self, stage: Stage, pull_request: Option<u64>) -> StageRequest {
+        StageRequest {
+            stage,
             repo: self.repo,
-            number: self.number,
+            issue: self.number,
+            pull_request,
             app_id: self.app_id,
             private_key: self.private_key.unwrap_or_else(paths::default_private_key),
             overrides: self.overrides.into(),

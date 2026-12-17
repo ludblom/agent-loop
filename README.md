@@ -43,30 +43,45 @@ git merge agent-loop/1797426009-218314
 
 ## Working on a GitHub issue
 
-`agent-loop issue` works on an issue as a GitHub App and opens a draft pull
-request:
+Work on an issue runs in three stages. Each stage is its own command that works
+as a GitHub App, clones the repository fresh, posts its result on GitHub and
+prints a JSON report:
 
 ```sh
-export AGENT_LOOP_APP_ID=6250338
-agent-loop issue ludblom/agent-loop-sandbox 1
+export AGENT_LOOP_APP_ID=6265318
+agent-loop plan ludblom/poker_player 1
+agent-loop implement ludblom/poker_player 1
+agent-loop review ludblom/poker_player 1 --pr 2
+agent-loop implement ludblom/poker_player 1 --pr 2
 ```
 
-It clones the repository fresh into a temporary directory, runs the same loop
-with the issue title and body as the task, and then:
+| Stage                | Tools                | Reads                                  | Posts                                                      |
+| -------------------- | -------------------- | -------------------------------------- | ---------------------------------------------------------- |
+| `plan`               | read-only            | issue                                  | the plan as an issue comment, or stops with `blocked`      |
+| `implement`          | edit + `cargo`       | issue, latest plan                     | a branch and a draft pull request that starts `Closes #n`  |
+| `review --pr <n>`    | read-only            | issue, latest plan, pull request diff  | a pull request review: approve or request changes          |
+| `implement --pr <n>` | edit + `cargo`       | issue, latest plan, latest review      | a commit on the pull request's branch and a comment on it  |
 
-- **On success:** pushes the branch, opens a draft pull request that closes the
-  issue and lists the checks the harness ran, labels the issue `agent:done` and
-  comments with a link.
-- **Otherwise:** labels the issue `agent:needs-human` and comments with the
-  reason. Nothing is pushed; the local clone is kept for inspection.
+The implement stage is the harness loop described below; its checks and
+guardrails decide whether the work is accepted. The plan and review stages run
+Claude Code once with read-only tools, and the harness refuses their result if
+the checkout changed anyway.
 
-While it runs, the issue carries `agent:working`.
+Stages only trust plans and reviews that the App itself posted, recognised by a
+hidden marker on the first line. The App cannot approve or request changes on
+its own pull request, so its reviews are comments whose marker carries the
+verdict. A review stage only accepts pull requests from an `agent-loop/` branch
+in the same repository.
+
+The stages do not touch labels; the controller does. On failure an implement
+stage keeps its local clone for inspection and pushes nothing.
 
 ### GitHub App setup
 
 1. Create an App at <https://github.com/settings/apps/new> with the webhook
    turned off and these repository permissions: Contents, Issues and Pull
-   requests read and write.
+   requests read and write. Its name becomes the `<name>[bot]` login that
+   stages look for on plans and reviews.
 2. Note the **App ID** (not the Client ID) and generate a private key.
 3. Install the App on the repositories it should work on.
 4. Store the key outside any repository:
@@ -101,18 +116,38 @@ checks = [
 protect = ["tests/", "Cargo.toml"]
 
 [budget]
-max_cost_usd = 2.0
+max_cost_usd = 2.0     # per stage run
 max_iterations = 5
+max_review_rounds = 2  # fix rounds after a review requests changes
 
 [timeouts]
 check_secs = 900   # per check command
 agent_secs = 1800  # per Claude Code run
 ```
 
-The file is read from the base commit through git, not from the agent's working
-copy, and `.agent-loop/` is always protected, so an agent cannot weaken its own
-checks. Unknown keys are an error, so a typo such as `protected` does not
-silently drop a guardrail. An empty `checks` list is refused.
+The file is read through git from the base commit, or by the stage commands from
+the default branch, never from the agent's working copy, and `.agent-loop/` is
+always protected, so an agent cannot weaken its own checks. Unknown keys are an
+error, so a typo such as `protected` does not silently drop a guardrail. An
+empty `checks` list is refused.
+
+## Adding a repository
+
+`scripts/add-repo.sh` sets a repository up for agent-loop. It needs `gh` signed
+in with access to the repository, plus `jq`, `curl` and `openssl`:
+
+```sh
+scripts/add-repo.sh ludblom/another-repo --app-id 6265318 --model sonnet \
+  --protect tests/ --protect .github/ --dry-run
+```
+
+It checks that the App is installed on the repository (using the App key),
+creates the `agent:*` labels, opens a pull request that adds
+`.agent-loop/config.toml` if the default branch has none, and adds a `[[repo]]`
+entry to the controller config. Every step skips what is already in place, so
+it is safe to run again. A repository without a `Cargo.toml` needs its checks
+passed with `--check`. Run it with `--dry-run` first, merge the config pull
+request after checking the checks, and restart the controller.
 
 ## Running the controller
 
@@ -131,45 +166,62 @@ max_concurrent_jobs = 2   # default 1
 # database = "~/.local/share/agent-loop/jobs.db"
 
 [github_app]
-app_id = 6250338
+app_id = 6265318
 # private_key = "~/.config/agent-loop/app.pem"
 
 [[repo]]
-name = "ludblom/agent-loop-sandbox"
+name = "ludblom/poker_player"
 
 # [[repo]]
 # name = "ludblom/another-repo"
 ```
 
-Every poll it lists open issues labelled `agent:ready` in each repo and starts
-an `agent-loop issue` process for each eligible one, up to `max_concurrent_jobs`
-at a time. Each job's JSON report is read from its standard output.
+Every poll it lists open issues labelled `agent:ready` in each repo and queues a
+job for each eligible one. A job runs the stages one at a time, each as an
+`agent-loop <stage>` child process, up to `max_concurrent_jobs` processes at a
+time. Each stage's JSON report is read from its standard output, and the
+controller alone decides the next stage:
 
-| Situation                                                        | What the controller does                                      |
-| ---------------------------------------------------------------- | ------------------------------------------------------------- |
-| `agent:ready` and no other `agent:*` label                       | Queues and starts a job                                       |
-| `agent:working`, `agent:needs-human` or `agent:done` is also set | Leaves the issue alone                                        |
-| `agent:ready` removed while a job is queued or running           | Cancels the job and clears `agent:working`, without a comment |
-| A job crashes without a report, or its lease expires             | Labels the issue `agent:needs-human` and comments             |
-| An open agent pull request already closes the issue              | Labels it `agent:done` without starting a new run             |
+```text
+plan ──► implement ──► review ──► approved: agent:done
+              ▲           │
+              └───────────┘ changes requested, at most max_review_rounds times
+```
+
+| Situation                                                        | What the controller does                                       |
+| ---------------------------------------------------------------- | -------------------------------------------------------------- |
+| `agent:ready` and no other `agent:*` label                       | Queues a job at `plan` and sets `agent:working`                |
+| An open agent pull request already closes the issue              | Queues the job at `review` of that pull request instead        |
+| `agent:working`, `agent:needs-human` or `agent:done` is also set | Leaves the issue alone                                         |
+| The reviewer approves                                            | Sets `agent:done` and comments; the pull request stays a draft |
+| A stage stops without success, or the round limit is reached     | Sets `agent:needs-human` and comments with the reason          |
+| `agent:ready` removed while a job is queued or running           | Cancels the job and clears `agent:working`, without a comment  |
+| A stage crashes without a report, or its lease expires           | Sets `agent:needs-human` and comments                          |
+| A job's pull request is merged or closed                         | Records it in the job store                                    |
 
 To retry an issue that ended in `agent:needs-human`, remove that label; the
 issue is picked up again on the next poll if it still has `agent:ready`. As a
 cost guard, an issue is started at most three times per 24 hours.
 
 Job state lives in SQLite at `~/.local/share/agent-loop/jobs.db`: a `jobs` table
-(queued, working, pr_open, needs_human, cancelled, failed, lost) and an
-append-only `events` table. A partial unique index allows only one active job
-per issue, and leases detect jobs a crashed controller lost track of.
+and an append-only `events` table. A job is `queued` or `working` on its current
+stage, and ends `done` (approved, waiting for a person), `needs_human`,
+`cancelled`, `failed` or `lost`. A `done` job becomes `merged` or `closed` when
+a person merges or closes its pull request. A job also records its pull request,
+its review round count and the cost of all its stages. A partial unique index
+allows only one active job per issue, and leases detect jobs a crashed
+controller lost track of. The database schema is migrated on start.
 
-Ctrl-C or SIGTERM stops the controller cleanly: running jobs are cancelled,
+Ctrl-C or SIGTERM stops the controller cleanly: running stages are cancelled,
 which kills their Claude Code and cargo processes and clears `agent:working`.
-Issues still labelled `agent:ready` are picked up again on the next start.
+Issues still labelled `agent:ready` are picked up again on the next start, at
+`review` if they already have a pull request. Jobs that were queued between two
+stages continue where they were.
 
 ## Options
 
-Options for `agent-loop run`. Apart from the first four, `agent-loop issue`
-accepts them too. Command-line options override the repo configuration.
+Options for `agent-loop run`. Apart from the first four, the stage commands
+accept them too. Command-line options override the repo configuration.
 
 | Option                 | Default                                   | Description                                                             |
 | ---------------------- | ----------------------------------------- | ----------------------------------------------------------------------- |
@@ -199,8 +251,9 @@ agent-loop run --repo ../my-crate --task-file ticket.md \
 
 1. **Worktree.** A new git worktree is created from `--base` on a new branch
    `agent-loop/<id>`, under the system temp directory.
-2. **Settings.** The repo config is read from the base commit and merged with
-   the command-line options.
+2. **Settings.** The repo config is read from the base commit (for the stage
+   commands, always the default branch, even when continuing a pull request)
+   and merged with the command-line options.
 3. **Baseline.** The checks run once before any change, to record how many tests
    ran.
 4. **Agent run.** Claude Code runs in the worktree with a prompt holding the
@@ -300,8 +353,8 @@ fi
 | `src/cli.rs`        | Subcommands and their arguments                                        |
 | `src/settings.rs`   | Repo configuration merged with command-line overrides                  |
 | `src/harness.rs`    | The loop and its stop conditions                                       |
-| `src/issue.rs`      | The GitHub issue flow: labels, clone, loop, push, pull request         |
-| `src/controller/`   | The controller loop, its config, the SQLite job store and the executor |
+| `src/stages/`       | The plan, implement and review stages and their JSON report            |
+| `src/controller/`   | The controller loop, stage routing, config, job store and executor     |
 | `src/cancel.rs`     | Cancellation on SIGINT and SIGTERM                                     |
 | `src/labels.rs`     | The `agent:*` label names                                              |
 | `src/paths.rs`      | Default file locations                                                 |
@@ -332,5 +385,5 @@ inside a container or VM.
 
 ## Roadmap
 
-Next steps are plan and review stages, responding to CI failures, and running
-jobs as Kubernetes Jobs. See `docs/architecture.md` for the design.
+Next steps are responding to CI failures and running stages as Kubernetes Jobs.
+See `docs/architecture.md` for the design.

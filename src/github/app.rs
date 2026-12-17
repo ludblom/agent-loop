@@ -45,6 +45,11 @@ struct Installation {
 }
 
 #[derive(Deserialize)]
+struct App {
+    slug: String,
+}
+
+#[derive(Deserialize)]
 struct AccessToken {
     token: String,
 }
@@ -68,6 +73,11 @@ impl AppCredentials {
             &serde_json::json!({ "repositories": [repo.name] }),
         )?;
         Ok(InstallationToken(access.token))
+    }
+
+    pub fn bot_login(&self, api: &Api) -> Result<String> {
+        let app: App = api.get("/app", &self.jwt()?)?;
+        Ok(format!("{}[bot]", app.slug))
     }
 
     fn jwt(&self) -> Result<String> {

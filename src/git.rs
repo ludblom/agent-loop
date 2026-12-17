@@ -20,10 +20,15 @@ pub fn clone(url: &str, destination: &Path, token: &InstallationToken) -> Result
     .map(drop)
 }
 
-pub fn push(dir: &Path, branch: &str, token: &InstallationToken) -> Result<()> {
+pub fn push(dir: &Path, local: &str, remote: &str, token: &InstallationToken) -> Result<()> {
     git(
         dir,
-        &["push", "--quiet", "origin", &format!("{branch}:{branch}")],
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{local}:refs/heads/{remote}"),
+        ],
         Some(token),
     )
     .map(drop)
@@ -31,6 +36,18 @@ pub fn push(dir: &Path, branch: &str, token: &InstallationToken) -> Result<()> {
 
 pub fn current_branch(dir: &Path) -> Result<String> {
     run(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+pub fn file_at(dir: &Path, rev: &str, path: &str) -> Result<Option<String>> {
+    let object = format!("{rev}:{path}");
+    if run(dir, &["cat-file", "-e", &object]).is_err() {
+        return Ok(None);
+    }
+    run(dir, &["show", &object]).map(Some)
+}
+
+pub fn is_clean(dir: &Path) -> Result<bool> {
+    Ok(run(dir, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
 
 fn git(dir: &Path, args: &[&str], token: Option<&InstallationToken>) -> Result<String> {

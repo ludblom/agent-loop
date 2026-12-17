@@ -51,14 +51,6 @@ impl Worktree {
         })
     }
 
-    pub fn file_at_base(&self, path: &str) -> Result<Option<String>> {
-        let object = format!("{}:{path}", self.base_commit);
-        if git(&self.repo, &["cat-file", "-e", &object]).is_err() {
-            return Ok(None);
-        }
-        git(&self.repo, &["show", &object]).map(Some)
-    }
-
     pub fn stage_all(&self) -> Result<()> {
         git(&self.path, &["add", "--all"]).map(drop)
     }

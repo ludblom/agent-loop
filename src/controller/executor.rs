@@ -6,10 +6,14 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
 
+use crate::stages::Stage;
+
 pub struct JobSpec<'a> {
     pub id: i64,
     pub repo: &'a str,
     pub issue: u64,
+    pub stage: Stage,
+    pub pull_request: Option<u64>,
 }
 
 pub struct FinishedJob {
@@ -49,10 +53,15 @@ impl LocalProcess {
 
 impl Executor for LocalProcess {
     fn start(&mut self, job: &JobSpec) -> Result<()> {
-        let mut child = Command::new(&self.program)
-            .arg("issue")
+        let mut command = Command::new(&self.program);
+        command
+            .arg(job.stage.as_str())
             .arg(job.repo)
-            .arg(job.issue.to_string())
+            .arg(job.issue.to_string());
+        if let Some(pull) = job.pull_request {
+            command.arg("--pr").arg(pull.to_string());
+        }
+        let mut child = command
             .arg("--app-id")
             .arg(self.app_id.to_string())
             .arg("--private-key")
