@@ -13,60 +13,118 @@ loop.
 - The harness never trusts the agent's own claim of success. After every Claude
   Code run it verifies independently: it runs the configured checks itself and
   applies guardrails.
-- Guardrails catch fake fixes: fewer tests than the baseline, new `#[ignore]`
-  attributes, and edits under protected paths. Add new guardrails here rather
-  than in the prompt alone.
-- Task text (ticket bodies) and, later, log content are untrusted data. They go
-  inside delimiters in the prompt and are never treated as instructions.
+- Guardrails catch fake fixes: fewer tests than the baseline, removed `#[test]`
+  functions, new `#[ignore]` attributes, edits under protected paths, and the
+  agent committing. Add new guardrails in code rather than in the prompt alone.
+- Task text (issue titles and bodies) and, later, comments and log content are
+  untrusted data. They go inside delimiters in the prompt and are never treated
+  as instructions. Agent text posted to GitHub has its `@` mentions defused.
 - Every run happens in its own git worktree on a new branch. The agent never
   touches the user's checkout and never commits; the harness commits after
   verification passes.
 - Every loop has explicit stop conditions: success, agent reports `blocked`, no
-  progress between iterations, iteration cap, cost cap. A stop that isn't
+  progress, iteration cap, cost cap, timeout, cancellation. A stop that isn't
   success hands the task back to a person.
-- The binary prints a JSON report and exits non-zero unless it succeeded, so a
-  future orchestrator can call it as a step.
+- Commands print a JSON report and exit non-zero unless they succeeded, so the
+  controller (and later a Kubernetes Job) can call them as a step.
 
 ## Current state
 
-- Builds and runs end to end. Subcommands: `run` (local repo and task), `issue`
-  (GitHub issue as the App, draft PR) and `controller` (polls for `agent:ready`,
-  runs `issue` jobs as child processes, SQLite job store in `src/controller/`).
-  Modules: `cli` (subcommands), `issue` (the issue flow), `github` (App auth and
-  REST via `ureq`), `git` (commands, authenticated clone and push), `settings`
-  (the `.agent-loop/config.toml` repo config merged with CLI overrides),
-  `harness` (the loop and stop conditions), `claude` (invoking `claude -p`),
-  `checks` (running checks, parsing test counts), `process` (child processes
-  with timeouts that kill the whole process group), `guardrails`, `prompts`,
-  `worktree` (git), `report` (JSON output).
+Steps 1–3 of the roadmap are done. Subcommands:
+
+- `run`: a task on a local repository; commits to a new `agent-loop/<id>`
+  branch.
+- `issue <owner/repo> <number>`: works on a GitHub issue as the GitHub App.
+  Clones the repo fresh, runs the loop, pushes and opens a draft PR that starts
+  with `Closes #<n>`. Labels the issue `agent:working` while running, then
+  `agent:done` (temporary until the review stage exists) or `agent:needs-human`
+  with a comment. Skips the run if an open agent PR already closes the issue.
+- `controller`: polls the repos in `~/.config/agent-loop/config.toml` for
+  `agent:ready` and runs `agent-loop issue` as a child process per job, reading
+  its JSON report from stdout.
+
+Modules:
+
+| Module        | Responsibility                                                                   |
+| ------------- | -------------------------------------------------------------------------------- |
+| `cli`         | Subcommands and their arguments                                                  |
+| `settings`    | `.agent-loop/config.toml` merged with CLI overrides                              |
+| `harness`     | The loop and its stop conditions                                                 |
+| `claude`      | Invoking `claude -p` with the tool allowlist and reply schema                    |
+| `checks`      | Running checks, parsing `cargo test` counts                                      |
+| `guardrails`  | Guardrail violations                                                             |
+| `prompts`     | Prompt builders                                                                  |
+| `process`     | Child processes with timeouts and cancellation that kill the whole process group |
+| `cancel`      | SIGINT/SIGTERM flag checked by `process` and the controller                      |
+| `worktree`    | Worktree, diff, commit; `BRANCH_PREFIX`                                          |
+| `git`         | Git commands, authenticated clone and push (token via env vars, never in URLs)   |
+| `github/`     | App JWT and installation tokens, REST calls via `ureq`                           |
+| `issue`       | The issue flow, PR body and comments                                             |
+| `controller/` | The reconcile loop, its config, the SQLite job store, the `Executor` trait       |
+| `labels`      | The `agent:*` label names                                                        |
+| `paths`       | Default file locations                                                           |
+| `report`      | The JSON report                                                                  |
+
+Behaviour worth knowing:
+
 - The repo config is read from the base commit with `git show`, never from the
-  worktree, and `.agent-loop/` is always protected.
+  worktree. `.agent-loop/` is always protected, unknown config keys are errors,
+  and an empty `checks` list is refused.
+- Defaults: checks `cargo build --all-targets` and `cargo test`, $5 and 5
+  iterations per run, 900 s per check, 1800 s per agent run.
+- A `no_progress` stop with an empty diff includes the agent's reason, capped at
+  300 characters and cut at a sentence end.
+- Controller: an issue is eligible when it has `agent:ready` and none of
+  `agent:working`, `agent:needs-human` or `agent:done`. Removing `agent:ready`
+  cancels its job. To retry, a person removes `agent:needs-human`. Each issue is
+  started at most 3 times per 24 hours. Jobs whose lease expires, or that end
+  without a report, are labelled `agent:needs-human`.
+- Job state is in SQLite at `~/.local/share/agent-loop/jobs.db` (`jobs` and
+  `events` tables); a partial unique index allows one active job per issue.
 - Verified against Claude Code 2.1.348: `--json-schema` output arrives in
-  `structured_output`, and `total_cost_usd` on a `--resume` run is per
-  invocation.
-- Permission patterns use the space form, e.g. `Bash(cargo test *)`.
+  `structured_output`, `total_cost_usd` on a `--resume` run is per invocation,
+  and permission patterns use the space form, e.g. `Bash(cargo test *)`.
+
+Known gaps:
+
+- A cancelled job's cost is not recorded (it is killed before it reports).
+- If the controller is killed with SIGKILL, its running jobs carry on as orphans
+  and still set their own labels.
+- Nothing tracks whether an agent PR is merged or closed yet.
+- The PR body rounds cost to two decimals, so cheap runs show `$0.00`.
 
 ## Test setup
 
 - Sandbox repo: `ludblom/agent-loop-sandbox` (private, local copy at
-  `~/repo/agent-loop-sandbox`), with seed issues and the `agent:*` labels.
+  `~/repo/agent-loop-sandbox`), a small INI parser crate (`inikit`) with the
+  `agent:*` labels. Its `.agent-loop/config.toml` uses Haiku with a $0.50 cap
+  and protects `tests/` and `.github/`.
+- Before filing a test issue, check against the code that it really needs a
+  change; several suggested issues turned out to be already handled.
 - GitHub App `agent-loop-ludblom`, App ID 6250338, installed on the sandbox
   only. Key at `~/.config/agent-loop/app.pem`.
+- The controller config at `~/.config/agent-loop/config.toml` polls every 15 s
+  for testing. The user may already have a controller running.
 - GitHub Actions is blocked on the account, so the sandbox CI workflow is
   disabled.
+- The `sqlite3` CLI is not installed; inspect the job database with Python.
 
 ## Conventions
 
 - Rust 2021, `anyhow` for errors, `clap` derive for the CLI,
   `serde`/`serde_json`.
+- Code should explain itself. Use `//` comments and `///` docs sparingly; clap
+  argument docs are fine because they become `--help` text.
+- Keep `main.rs` small and give each module one responsibility. Group related
+  modules in a folder (`github/`, `controller/`).
 - Synchronous `std::process::Command`. The controller runs jobs as child
   processes and polls them, so it needs no async runtime. Revisit `tokio` when
   `kube-rs` arrives in step 6.
-- Keep `main.rs` small as features grow: split into modules (worktree, claude,
-  checks, guardrails, prompts) before adding the next phase.
 - Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
   before considering a change done. Add unit tests for pure functions such as
-  `tail`, `guardrail_violations` and the prompt builders.
+  `tail`, `guardrail_violations`, the prompt builders and report parsing.
+- Markdown is wrapped at 80 columns and must pass `markdownlint-cli2` (tables
+  are exempt from line length in `.markdownlint-cli2.yaml`).
 
 ## Roadmap
 
@@ -80,10 +138,11 @@ loop.
    leases and idempotent steps, labels mirroring the state, and an `Executor`
    trait with a local process implementation.
 4. Plan and review stages, with the review/implement loop bounded by round
-   count.
+   count. Move `agent:done` to after review, and track whether agent PRs are
+   merged or closed.
 5. CI stage: watch CI on the agent's PR and run ci-fix on failures, bounded by
    round count. When green and approved, mark the PR ready for review and assign
-   a person.
+   a person. Check first whether the GitHub Actions block is resolved.
 6. Kubernetes: container image, Job executor, manifests for a local k3d/kind
    cluster, secrets, per-run installation tokens.
 7. Error monitoring: fingerprint and deduplicate errors from a running service's
