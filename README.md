@@ -1,12 +1,16 @@
 # agent-loop
 
-An edit/test/iterate harness around Claude Code headless mode (`claude -p`).
-Give it a Rust repository and a task; it lets Claude Code work on the task in an
-isolated git worktree, verifies the result itself, and commits to a new branch
-only when the checks pass.
+An AI-native engineering pipeline in Rust. A person labels a GitHub issue
+`agent:ready`; agents plan the work, implement it and review it, and the issue
+ends with a reviewed draft pull request. A person always merges.
 
-The agent's own claim of success is never trusted. After every run the harness
-runs the checks and applies guardrails on its own.
+At its core is an edit/test/iterate harness around Claude Code headless mode
+(`claude -p`). Given a Rust repository and a task, it lets Claude Code work in an
+isolated git worktree, verifies the result itself, and commits to a new branch
+only when the checks pass. The agent's own claim of success is never trusted:
+after every run the harness runs the checks and applies guardrails on its own.
+
+The design and where it is heading are in `docs/architecture.md`.
 
 ## Requirements
 
