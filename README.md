@@ -425,5 +425,5 @@ version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See `LICENSE` for the full text.
 
-This license applies to every version of agent-loop, including all commits made
-before the `LICENSE` file was added.
+This license applies to every version of agent-loop in this repository's
+history.
