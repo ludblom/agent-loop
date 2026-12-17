@@ -113,8 +113,12 @@ Known gaps:
 - Cost is capped per stage run (`max_cost_usd`), not per job across stages.
 - Review comments from people on the PR are not fed to the implement stage;
   only the agent reviewer's latest review is.
-- The plan → implement → review loop has not yet been run end to end against
-  the test repo.
+- Verified live on 2026-12-17 (poker_player#2, Claude Code 2.1.351): plan →
+  implement → review → approved → `agent:done` → merged, $0.02 with Haiku.
+  `implement --pr` was verified by hand on poker_player PR #6 with a
+  request-changes review posted as the App. Not yet seen live: the controller
+  routing a real change request, and the round-limit hand-off. With small,
+  clear issues the Haiku reviewer has so far always approved.
 - The PR body rounds cost to two decimals, so cheap runs show `$0.00`.
 
 ## Test setup
